@@ -220,7 +220,7 @@ fn build_win32_res(frames: &[(u32, Vec<u8>)]) -> Vec<u8> {
     }
     push_res_record(&mut res, 14, 1, 0x1030, 0x0409, &grp);
 
-    // RT_VERSION (type = 16), ID = 1 -> sets friendly "PC Resource Monitor" name in Task Manager
+    // RT_VERSION (type = 16), ID = 1 -> sets friendly "ClearStat" name in Task Manager
     let ver = build_version_info_res();
     push_res_record(&mut res, 16, 1, 0x0030, 0x0409, &ver);
 
@@ -244,12 +244,12 @@ fn build_version_info_res() -> Vec<u8> {
     fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateLS
 
     let strings = [
-        ("FileDescription", "PC Resource Monitor"),
-        ("ProductName", "PC Resource Monitor"),
+        ("FileDescription", "ClearStat"),
+        ("ProductName", "ClearStat"),
         ("FileVersion", "1.0.0.0"),
         ("ProductVersion", "1.0.0.0"),
-        ("OriginalFilename", "hwmon-app.exe"),
-        ("InternalName", "PC Resource Monitor"),
+        ("OriginalFilename", "ClearStat.exe"),
+        ("InternalName", "ClearStat"),
     ];
 
     let string_table = build_ver_node("040904B0", 1, &[], |buf| {

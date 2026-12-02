@@ -3,6 +3,10 @@ name = "hwmon-app"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "ClearStat"
+path = "src/main.rs"
+
 [dependencies]
 hwmon-core = { path = "../hwmon-core" }
 hwmon-themes = { path = "../hwmon-themes" }

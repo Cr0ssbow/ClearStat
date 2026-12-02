@@ -64,7 +64,7 @@ impl TrayManager {
             main_icon: None,
             metric_slots: Vec::with_capacity(MAX_TRAY_SLOTS),
         };
-        mgr.install_main_icon("PC Resource Monitor", ArgbColor::rgb(2, 132, 199));
+        mgr.install_main_icon("ClearStat", ArgbColor::rgb(2, 132, 199));
         mgr
     }
 
@@ -110,7 +110,7 @@ impl TrayManager {
             .and_then(|s| s.value.as_ref())
             .map(|v| format!("RAM {:.0}%", v.current))
             .unwrap_or_default();
-        let tip = format!("PC Resource Monitor\n{cpu_str}  {ram_str}");
+        let tip = format!("ClearStat\n{cpu_str}  {ram_str}");
 
         let mut main_nid = make_nid(self.hwnd, MAIN_ICON_ID);
         main_nid.uFlags = NIF_TIP;

@@ -430,7 +430,7 @@ impl LiquidGlassUi {
         );
 
         if !is_col {
-            draw_text(rt, brush, &self.fmt_heading, "HWMon", x + 16.0, y + 12.0, w - 66.0, 32.0, pal.primary_text);
+            draw_text(rt, brush, &self.fmt_heading, "ClearStat", x + 16.0, y + 12.0, w - 66.0, 32.0, pal.primary_text);
         }
 
         // Nav items

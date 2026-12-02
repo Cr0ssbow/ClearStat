@@ -115,14 +115,14 @@ fn main() {
         let _ = InitCommonControlsEx(&icc);
     }
 
-    let class_name = w!("PcResourceMonitorMainWindow");
+    let class_name = w!("ClearStatMainWindow");
 
     // Single-instance guard: if already running, restore/focus the existing window and exit cleanly.
     let single_mutex = unsafe {
         CreateMutexW(
             None,
             false,
-            w!("Local\\PcResourceMonitor_SingleInstance_Mutex_v1"),
+            w!("Local\\ClearStat_SingleInstance_Mutex_v1"),
         )
         .ok()
     };
@@ -213,7 +213,7 @@ fn main() {
         CreateWindowExW(
             Default::default(),
             class_name,
-            w!("PC Resource Monitor"),
+            w!("ClearStat"),
             init_style,
             wx,
             wy,

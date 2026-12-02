@@ -83,7 +83,7 @@ pub struct UiStrings {
 pub fn ui_strings(is_english: bool) -> UiStrings {
     if is_english {
         UiStrings {
-            app_title: "PC Resource Monitor",
+            app_title: "ClearStat",
             nav_overview: "Overview",
             nav_sensors: "Sensors",
             nav_peripherals: "Peripherals",
@@ -111,7 +111,7 @@ pub fn ui_strings(is_english: bool) -> UiStrings {
         }
     } else {
         UiStrings {
-            app_title: "PC Resource Monitor",
+            app_title: "ClearStat",
             nav_overview: "Сводка",
             nav_sensors: "Датчики",
             nav_peripherals: "Периферия",

@@ -824,7 +824,7 @@ pub fn query_windows_startup() -> bool {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
-            w!("PcResourceMonitor"),
+            w!("ClearStat"),
             RRF_RT_REG_SZ,
             None,
             None,
@@ -865,9 +865,10 @@ pub fn set_windows_startup(enable: bool) -> bool {
             std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2)
         };
         unsafe {
+            let _ = RegDeleteValueW(hkey, w!("PcResourceMonitor"));
             RegSetValueExW(
                 hkey,
-                w!("PcResourceMonitor"),
+                w!("ClearStat"),
                 Some(0),
                 REG_SZ,
                 Some(bytes),
@@ -875,7 +876,8 @@ pub fn set_windows_startup(enable: bool) -> bool {
             .is_ok()
         }
     } else {
-        let del = unsafe { RegDeleteValueW(hkey, w!("PcResourceMonitor")) };
+        let _ = unsafe { RegDeleteValueW(hkey, w!("PcResourceMonitor")) };
+        let del = unsafe { RegDeleteValueW(hkey, w!("ClearStat")) };
         del.is_ok()
     };
 

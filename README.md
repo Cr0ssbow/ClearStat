@@ -1,6 +1,6 @@
-# PC Resource Monitor
+# ClearStat
 
-Лёгкий и красивый монитор состояния компьютера для **Windows 10 / 11 (64-bit)**.  
+Лёгкий и красивый монитор состояния компьютера и беспроводной периферии для **Windows 10 / 11 (64-bit)**.  
 Показывает температуру, загрузку и характеристики процессора, видеокарты, оперативной памяти, дисков (включая ресурс SSD), сети и батареи — при этом занимает меньше **1 МБ** на диске и практически не нагружает компьютер даже во время игр.
 
 ---
@@ -8,7 +8,7 @@
 ## Зачем он нужен и почему это безопасно
 
 - **Безопасно для ПК:** программа работает **только на чтение**. Она не устанавливает никаких драйверов ядра, не меняет реестр Windows, не разгоняет железо и не управляет вентиляторами — случайно что-то сломать или повредить комплектующие невозможно.
-- **Один файл — без установки:** не требует ни установщика, ни `.NET`, ни браузерных движков. Просто скачайте `hwmon-app.exe` и запустите.
+- **Один файл — без установки:** не требует ни установщика, ни `.NET`, ни браузерных движков. Просто скачайте `ClearStat.exe` и запустите.
 - **Сверхлёгкий:**
   - В фоне (в трее около часов): **~1–2 МБ** оперативной памяти, `0 МБ` видеопамяти, `< 0.2%` CPU.
   - В режиме **Minimal Native** (компактная таблица): **~11 МБ** ОЗУ, `0 МБ` видеопамяти.
@@ -18,15 +18,15 @@
 
 ## Скачать готовую программу
 
-[![GitHub Releases](https://img.shields.io/badge/GitHub%20Releases-Скачать%20hwmon--app.exe-10B981?style=for-the-badge&logo=github)](https://github.com/Cr0ssbow/PC-Monitor/releases/latest/download/hwmon-app.exe)
+[![GitHub Releases](https://img.shields.io/badge/GitHub%20Releases-Скачать%20ClearStat.exe-10B981?style=for-the-badge&logo=github)](https://github.com/Cr0ssbow/PC-Monitor/releases/latest/download/ClearStat.exe)
 
-- **Прямая ссылка на последний `hwmon-app.exe`:** [Скачать hwmon-app.exe](https://github.com/Cr0ssbow/PC-Monitor/releases/latest/download/hwmon-app.exe)
+- **Прямая ссылка на последний `ClearStat.exe`:** [Скачать ClearStat.exe](https://github.com/Cr0ssbow/PC-Monitor/releases/latest/download/ClearStat.exe)
 - **Все версии и список изменений (вкладка Releases):** [github.com/Cr0ssbow/PC-Monitor/releases](https://github.com/Cr0ssbow/PC-Monitor/releases)
 
-> Файл полностью автономный (для Windows 10 / 11, 64-бит) — устанавливать ничего дополнительно не нужно, просто скачайте и запустите `hwmon-app.exe`.
+> Файл полностью автономный (для Windows 10 / 11, 64-бит) — устанавливать ничего дополнительно не нужно, просто скачайте и запустите `ClearStat.exe`.
 
 > **Совет:** если хотите, чтобы программа сразу запускалась свёрнутой в трей (рядом с часами), создайте ярлык и добавьте в поле «Объект» ключ `--minimized`:  
-> `hwmon-app.exe --minimized`
+> `ClearStat.exe --minimized`
 
 ---
 
@@ -62,7 +62,7 @@
 - **Почему не показывается температура процессора или обороты корпусных вентиляторов?**
   - Программа работает строго в безопасном пользовательском режиме без драйверов ядра, а Windows без такого драйвера не отдаёт датчики температуры CPU и материнской платы. При этом температуры видеокарты (NVIDIA/AMD) и SSD/NVMe считываются напрямую без драйверов.
 - **Где хранятся мои настройки?**
-  - В одном небольшом файле: `%LocalAppData%\PcResourceMonitor\settings.json`. Чтобы сбросить всё к заводским параметрам, достаточно удалить этот файл.
+  - В одном небольшом файле: `%LocalAppData%\ClearStat\settings.json`. Чтобы сбросить всё к заводским параметрам, достаточно удалить этот файл.
 
 ---
 
@@ -92,4 +92,4 @@ cargo test --workspace
 cargo build --release -p hwmon-app
 ```
 
-Собранный бинарный файл: `target\release\hwmon-app.exe` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
+Собранный бинарный файл: `target\release\ClearStat.exe` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).

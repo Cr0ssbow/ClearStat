@@ -248,7 +248,7 @@ pub fn default_settings_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("PcResourceMonitor").join("settings.json")
+    base.join("ClearStat").join("settings.json")
 }
 
 pub fn load_settings(path: Option<&Path>) -> AppSettings {
@@ -257,6 +257,21 @@ pub fn load_settings(path: Option<&Path>) -> AppSettings {
         Some(p) => p,
         None => {
             owned = default_settings_path();
+            if !owned.exists() {
+                // Seamless one-time fallback from legacy PcResourceMonitor folder
+                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                    let legacy = PathBuf::from(local).join("PcResourceMonitor").join("settings.json");
+                    if legacy.exists() {
+                        if let Ok(raw_leg) = std::fs::read_to_string(&legacy) {
+                            let clean_raw = raw_leg.trim_start_matches('\u{FEFF}');
+                            if let Ok(mut parsed) = serde_json::from_str::<AppSettings>(clean_raw) {
+                                parsed.sanitize();
+                                return parsed;
+                            }
+                        }
+                    }
+                }
+            }
             &owned
         }
     };
