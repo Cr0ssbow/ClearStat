@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "hwmon-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hwmon-core",
  "hwmon-themes",
@@ -14,14 +14,14 @@ dependencies = [
 
 [[package]]
 name = "hwmon-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "hwmon-themes"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",

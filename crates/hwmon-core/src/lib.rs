@@ -5,6 +5,7 @@ pub mod gpu;
 pub mod manager;
 pub mod model;
 pub mod network;
+pub mod peripherals;
 pub mod smbios;
 pub mod storage;
 

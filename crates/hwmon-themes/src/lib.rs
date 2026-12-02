@@ -1,16 +1,18 @@
 pub mod catalog;
 pub mod color;
+pub mod custom_theme;
 pub mod i18n;
 pub mod icons;
 pub mod particles;
 pub mod settings;
 
 pub use catalog::{AppThemeDefinition, DEFAULT_THEME_ID, THEMES, ThemeSurfacePalette, WeatherEffectKind, find_by_id};
-pub use color::{ArgbColor, hsl_to_color};
+pub use color::{ArgbColor, hsl_to_color, parse_hex_color, rgb_to_hue};
+pub use custom_theme::{CustomThemeConfig, weather_from_slug, weather_to_slug};
 pub use i18n::{LanguagePreference, UiStrings, detect_os_is_russian, resolve_is_english, tr, ui_strings};
 pub use icons::{PathCmd, parse_svg_path, paths, weather_icon_path};
 pub use particles::{AmbientOrbState, PARTICLE_POOL_SIZE, Particle, ParticleShape, WeatherSimulation, compute_ambient_orbs};
-pub use settings::{AppSettings, OverviewConfig, SubsystemSettings, TraySensorPin, UiMode, WindowRect, default_settings_path, load_settings, save_settings};
+pub use settings::{AppSettings, OverviewConfig, PeripheralTransportOverride, SubsystemSettings, TraySensorPin, UiMode, WindowRect, default_settings_path, load_settings, save_settings};
 
 #[cfg(test)]
 mod tests {
@@ -111,5 +113,36 @@ mod tests {
         assert!(resolve_is_english(LanguagePreference::En, true));
         assert!(!resolve_is_english(LanguagePreference::Auto, true));
         assert!(resolve_is_english(LanguagePreference::Auto, false));
+    }
+
+    #[test]
+    fn custom_theme_json_roundtrip_and_palette_generation() {
+        let ct = CustomThemeConfig {
+            id: "custom-neon".to_string(),
+            name: "Neon Synth".to_string(),
+            accent_primary: "#EC4899".to_string(),
+            accent_secondary: "#06B6D4".to_string(),
+            background_color: "#130924".to_string(),
+            card_opacity: 60,
+            weather_effect: "neon".to_string(),
+            background_image_path: Some(r"C:\wallpapers\test.png".to_string()),
+            background_image_opacity: 75,
+            is_light: false,
+        };
+        let json = ct.export_json().unwrap();
+        let imported = CustomThemeConfig::import_json(&json).unwrap();
+        assert_eq!(imported, ct);
+        assert_eq!(imported.parsed_weather(), WeatherEffectKind::NeonSparks);
+
+        let pal = imported.build_palette(false);
+        assert_eq!(pal.accent_primary, ArgbColor::rgb(0xEC, 0x48, 0x99));
+        let pal_light = imported.build_palette(true);
+        assert_ne!(pal.window_bg_top, pal_light.window_bg_top);
+
+        let mut s = AppSettings::default();
+        s.custom_themes.push(imported);
+        s.theme_id = "custom-neon".to_string();
+        s.sanitize();
+        assert_eq!(s.theme_id, "custom-neon");
     }
 }

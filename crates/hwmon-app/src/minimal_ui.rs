@@ -364,7 +364,7 @@ impl MinimalNativeUi {
             state.settings.is_light_theme,
             state.is_english,
         );
-        let pal = state.theme().palette(state.settings.is_light_theme);
+        let pal = state.resolved_palette();
         let s = ui_strings(state.is_english);
 
         if key != self.last_theme_key {
@@ -439,7 +439,7 @@ impl MinimalNativeUi {
         };
         let w = (strip_rc.right - strip_rc.left).max(100);
         let h = (strip_rc.bottom - strip_rc.top).max(24);
-        let pal = state.theme().palette(state.settings.is_light_theme);
+        let pal = state.resolved_palette();
         let card_bg = pal.window_bg_top.blend_over_opaque(pal.glass_card_mid);
 
         let bmi = BITMAPINFO {
@@ -548,11 +548,21 @@ impl MinimalNativeUi {
             (IDC_COMBO_THEME, CBN_SELCHANGE) => {
                 if let Some(combo) = self.combo_theme {
                     let sel = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 };
-                    if sel >= 0 && (sel as usize) < THEMES.len() {
-                        state.settings.theme_id = THEMES[sel as usize].id.to_string();
-                        state.save();
-                        self.apply_theme_and_labels(state);
-                        return Some(UiActionResult::Redraw);
+                    if sel >= 0 {
+                        let idx = sel as usize;
+                        if idx < state.settings.custom_themes.len() {
+                            state.settings.theme_id = state.settings.custom_themes[idx].id.clone();
+                            state.save();
+                            self.apply_theme_and_labels(state);
+                            return Some(UiActionResult::Redraw);
+                        } else if let Some(b_idx) = idx.checked_sub(state.settings.custom_themes.len())
+                            && b_idx < THEMES.len()
+                        {
+                            state.settings.theme_id = THEMES[b_idx].id.to_string();
+                            state.save();
+                            self.apply_theme_and_labels(state);
+                            return Some(UiActionResult::Redraw);
+                        }
                     }
                 }
             }
@@ -596,7 +606,7 @@ impl MinimalNativeUi {
 
         if Some(nmhdr.hwndFrom) == self.list && nmhdr.code == NM_CUSTOMDRAW {
             let cd = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
-            let pal = state.theme().palette(state.settings.is_light_theme);
+            let pal = state.resolved_palette();
             let base_bg = pal.window_bg_top.blend_over_opaque(pal.glass_card_mid);
             match cd.nmcd.dwDrawStage.0 {
                 CDDS_PREPAINT => return Some(LRESULT(CDRF_NOTIFYITEMDRAW)),
@@ -633,12 +643,22 @@ impl MinimalNativeUi {
         unsafe {
             let _ = SendMessageW(combo, 0x014B /* CB_RESETCONTENT */, None, None);
             let mut active_idx = 0usize;
-            for (i, t) in THEMES.iter().enumerate() {
+            let mut cur_i = 0usize;
+            for ct in &state.settings.custom_themes {
+                if ct.id == state.settings.theme_id {
+                    active_idx = cur_i;
+                }
+                let wide: Vec<u16> = format!("★ {}", ct.name).encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(wide.as_ptr() as isize)));
+                cur_i += 1;
+            }
+            for t in THEMES.iter() {
                 if t.id == state.settings.theme_id {
-                    active_idx = i;
+                    active_idx = cur_i;
                 }
                 let wide: Vec<u16> = t.name(state.is_english).encode_utf16().chain(std::iter::once(0)).collect();
                 let _ = SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(wide.as_ptr() as isize)));
+                cur_i += 1;
             }
             let _ = SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(active_idx)), None);
         }

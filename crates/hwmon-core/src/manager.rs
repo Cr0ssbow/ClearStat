@@ -7,6 +7,7 @@ use crate::model::{
     SystemStaticInfo,
 };
 use crate::network::NetworkSampler;
+use crate::peripherals::{PeripheralDevice, PeripheralMonitor, TransportPreference};
 use crate::smbios::query_smbios;
 use crate::storage::StorageSampler;
 
@@ -19,6 +20,7 @@ pub struct TelemetryManager {
     gpu: GpuSampler,
     storage: StorageSampler,
     network: NetworkSampler,
+    peripherals: PeripheralMonitor,
     background_tray_mode: bool,
 }
 
@@ -49,6 +51,7 @@ impl TelemetryManager {
             gpu: GpuSampler::new(),
             storage: StorageSampler::new(),
             network: NetworkSampler::new(),
+            peripherals: PeripheralMonitor::new(),
             background_tray_mode: false,
         };
         manager.build_static_groups();
@@ -85,6 +88,21 @@ impl TelemetryManager {
         self.storage.set_pdh_active(!in_tray);
     }
 
+    pub fn peripherals(&self) -> &[PeripheralDevice] {
+        self.peripherals.devices()
+    }
+
+    pub fn set_peripheral_transports(
+        &mut self,
+        overrides: std::collections::HashMap<String, TransportPreference>,
+    ) {
+        self.peripherals.set_transport_overrides(overrides);
+    }
+
+    pub fn force_refresh_peripherals(&mut self) -> &[PeripheralDevice] {
+        self.peripherals.force_refresh()
+    }
+
     pub fn poll_now(&mut self) -> &SensorTree {
         self.tree.sample_count += 1;
 
@@ -98,6 +116,7 @@ impl TelemetryManager {
         if self.subsystems.gpu {
             self.poll_gpu_groups();
         }
+        self.poll_peripherals_group();
         if !self.background_tray_mode {
             if self.subsystems.storage {
                 self.poll_storage_groups();
@@ -754,6 +773,69 @@ impl TelemetryManager {
                     v,
                     SensorUnit::Volts,
                     2,
+                );
+            }
+        }
+    }
+
+    fn poll_peripherals_group(&mut self) {
+        let snapshot: Vec<(String, String, Option<u8>, bool, crate::peripherals::ConnectionTransport, bool)> = self
+            .peripherals
+            .poll()
+            .iter()
+            .filter(|d| d.supports_tray_battery)
+            .map(|d| {
+                (
+                    d.tray_sensor_id.clone(),
+                    d.name.clone(),
+                    d.battery.as_ref().and_then(|b| b.percent),
+                    d.battery.as_ref().is_some_and(|b| b.charging),
+                    d.effective_transport,
+                    d.battery.as_ref().is_some_and(|b| b.standby),
+                )
+            })
+            .collect();
+
+        if snapshot.is_empty() {
+            return;
+        }
+
+        let parent = self.ensure_root_group(
+            "peripherals",
+            "Периферия",
+            "Peripherals",
+            "peripherals",
+        );
+
+        for (sensor_id, name, pct_opt, charging, transport, standby) in snapshot {
+            let suffix_ru = if charging { " (зарядка)" } else if standby { " (сон)" } else { "" };
+            let suffix_en = if charging { " (charging)" } else if standby { " (standby)" } else { "" };
+            if let Some(pct) = pct_opt {
+                parent.upsert_numeric(
+                    &sensor_id,
+                    &format!("{name}{suffix_ru}"),
+                    &format!("{name}{suffix_en}"),
+                    SensorKind::Load,
+                    pct as f64,
+                    SensorUnit::Percent,
+                    0,
+                );
+            } else {
+                let status_ru = if standby {
+                    "Сон / ожидание".to_string()
+                } else {
+                    format!("Нет % ({})", transport.label(false))
+                };
+                let status_en = if standby {
+                    "Standby".to_string()
+                } else {
+                    format!("No % ({})", transport.label(true))
+                };
+                parent.upsert_text(
+                    &sensor_id,
+                    &name,
+                    &name,
+                    format!("{status_ru} / {status_en}"),
                 );
             }
         }

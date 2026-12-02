@@ -5,7 +5,7 @@ mod glass_ui;
 mod minimal_ui;
 mod tray;
 
-use app_state::{AppState, UiAction, to_core_subsystems};
+use app_state::{AppState, UiAction, WM_APP_TELEMETRY_READY, to_core_subsystems};
 use glass_ui::LiquidGlassUi;
 use hwmon_core::PollInterval;
 use hwmon_themes::{UiMode, WindowRect};
@@ -16,11 +16,23 @@ use tray::{
     IDM_TRAY_EXIT, IDM_TRAY_LANG, IDM_TRAY_POLARITY, IDM_TRAY_RESET_MINMAX, IDM_TRAY_SHOW,
     IDM_TRAY_SWITCH_UI, TrayManager, WM_TRAY_ICON,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, FillRect, PAINTSTRUCT};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
 };
@@ -28,23 +40,27 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect, HICON, IDC_ARROW, IMAGE_ICON,
-    IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetTimer,
-    ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    ASFW_ANY, AllowSetForegroundWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
+    GetWindowRect, HICON, IDC_ARROW, IMAGE_ICON, IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadCursorW,
+    LoadImageW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NOTIFY, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
-const TIMER_TELEMETRY: usize = 1;
 const TIMER_ANIMATION: usize = 2;
-const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS
+const ANIM_INTERVAL_MS: u32 = 50; // ~20 FPS low-CPU ambient loop
 const SIZE_MINIMIZED: usize = 1;
 
 const WM_APP_APPLY_MODE: u32 = WM_APP + 20;
 const WM_APP_HIDE_TRAY: u32 = WM_APP + 21;
+const WM_APP_ACTIVATE_EXISTING: u32 = WM_APP + 25;
+const WM_APP_IMPORT_THEME: u32 = WM_APP + 26;
+const WM_APP_EXPORT_THEME: u32 = WM_APP + 27;
+const WM_APP_PICK_BG_IMAGE: u32 = WM_APP + 28;
 
 struct AppRuntime {
     hwnd: HWND,
@@ -99,8 +115,43 @@ fn main() {
         let _ = InitCommonControlsEx(&icc);
     }
 
-    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let class_name = w!("PcResourceMonitorMainWindow");
+
+    // Single-instance guard: if already running, restore/focus the existing window and exit cleanly.
+    let single_mutex = unsafe {
+        CreateMutexW(
+            None,
+            false,
+            w!("Local\\PcResourceMonitor_SingleInstance_Mutex_v1"),
+        )
+        .ok()
+    };
+    if unsafe { GetLastError() == ERROR_ALREADY_EXISTS } {
+        if let Ok(existing) = unsafe { FindWindowW(class_name, PCWSTR::null()) }
+            && !existing.0.is_null()
+        {
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(
+                    Some(existing),
+                    WM_APP_ACTIVATE_EXISTING,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        if let Some(m) = single_mutex {
+            unsafe {
+                let _ = CloseHandle(m);
+            }
+        }
+        unsafe {
+            CoUninitialize();
+        }
+        return;
+    }
+
+    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
 
     let app_icon = unsafe {
         LoadImageW(
@@ -177,6 +228,7 @@ fn main() {
     .expect("CreateWindowExW failed");
 
     let is_glass = state.settings.ui_mode == UiMode::LiquidGlass;
+    sync_window_chrome(hwnd, &state);
     let glass = if is_glass && !start_minimized {
         LiquidGlassUi::new(hwnd).ok()
     } else {
@@ -187,13 +239,13 @@ fn main() {
 
     if start_minimized {
         state.is_hidden_to_tray = true;
-        state.telemetry.set_background_tray_mode(true);
     } else if state.settings.ui_mode == UiMode::Minimal {
         minimal.mount(&state);
     }
     tray.update(&state);
+    state.start_background_telemetry(hwnd);
 
-    let poll_ms = state.settings.poll_interval_ms as u32;
+    let anim_on = is_glass && !start_minimized && state.settings.weather_animation_enabled;
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(AppRuntime {
@@ -207,8 +259,7 @@ fn main() {
     });
 
     unsafe {
-        let _ = SetTimer(Some(hwnd), TIMER_TELEMETRY, poll_ms, None);
-        if is_glass && !start_minimized {
+        if anim_on {
             let _ = SetTimer(Some(hwnd), TIMER_ANIMATION, ANIM_INTERVAL_MS, None);
         }
         if !start_minimized {
@@ -226,6 +277,11 @@ fn main() {
         }
         CoUninitialize();
     }
+    if let Some(m) = single_mutex {
+        unsafe {
+            let _ = CloseHandle(m);
+        }
+    }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -237,8 +293,20 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_TIMER => {
             with_app_mut(|app| {
-                if wparam.0 == TIMER_TELEMETRY {
-                    let _ = app.state.telemetry.poll_now();
+                if wparam.0 == TIMER_ANIMATION
+                    && !app.state.is_hidden_to_tray
+                    && app.state.settings.ui_mode == UiMode::LiquidGlass
+                    && app.state.settings.weather_animation_enabled
+                    && !unsafe { IsIconic(hwnd).as_bool() }
+                {
+                    render_glass(app);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_TELEMETRY_READY => {
+            with_app_mut(|app| {
+                if app.state.telemetry.pull_latest() {
                     app.tray.update(&app.state);
                     if app.state.is_hidden_to_tray {
                         if app.needs_tray_trim {
@@ -251,7 +319,7 @@ unsafe extern "system" fn wnd_proc(
                                 );
                             }
                         }
-                    } else {
+                    } else if !unsafe { IsIconic(hwnd).as_bool() } {
                         match app.state.settings.ui_mode {
                             UiMode::Minimal => app.minimal.refresh(&app.state),
                             UiMode::LiquidGlass => {
@@ -261,11 +329,25 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                     }
-                } else if wparam.0 == TIMER_ANIMATION {
-                    if !app.state.is_hidden_to_tray
-                        && app.state.settings.ui_mode == UiMode::LiquidGlass
-                        && !unsafe { IsIconic(hwnd).as_bool() }
-                    {
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_ACTIVATE_EXISTING => {
+            with_app_mut(|app| {
+                if app.state.is_hidden_to_tray {
+                    restore_from_tray_inner(app);
+                } else {
+                    unsafe {
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        } else {
+                            let _ = ShowWindow(hwnd, SW_SHOW);
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    sync_anim_timer(app);
+                    if app.state.settings.ui_mode == UiMode::LiquidGlass {
                         render_glass(app);
                     }
                 }
@@ -413,6 +495,59 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_IMPORT_THEME => {
+            let is_en = with_app(|a| a.state.is_english).unwrap_or(false);
+            let title = hwmon_themes::tr(is_en, "Импортировать тему", "Import Theme");
+            let filter: Vec<u16> = "Theme JSON (*.json;*.hwmontheme)\0*.json;*.hwmontheme\0All Files (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+            if let Some(path) = open_file_dialog_w(hwnd, title, &filter)
+                && let Ok(raw) = std::fs::read_to_string(&path)
+            {
+                with_app_mut(|app| {
+                    if app.state.import_custom_theme_json(&raw).is_ok() {
+                        sync_window_chrome(app.hwnd, &app.state);
+                        if app.state.settings.ui_mode == UiMode::LiquidGlass && !app.state.is_hidden_to_tray {
+                            render_glass(app);
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_APP_EXPORT_THEME => {
+            let payload = with_app_mut(|app| {
+                let target_id = app.state.pending_export_theme_id.take();
+                let res = app.state.export_theme_json(target_id.as_deref());
+                (app.state.is_english, res)
+            });
+            if let Some((is_en, Some((default_name, json)))) = payload {
+                let title = hwmon_themes::tr(is_en, "Экспортировать тему", "Export Theme");
+                let filter: Vec<u16> = "Theme JSON (*.hwmontheme.json;*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
+                    .encode_utf16()
+                    .collect();
+                if let Some(path) = save_file_dialog_w(hwnd, title, &filter, &default_name) {
+                    let _ = std::fs::write(path, json);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_PICK_BG_IMAGE => {
+            let is_en = with_app(|a| a.state.is_english).unwrap_or(false);
+            let title = hwmon_themes::tr(is_en, "Выбрать фоновое изображение", "Choose Background Image");
+            let filter: Vec<u16> = "Images (*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif\0All Files (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+            if let Some(path) = open_file_dialog_w(hwnd, title, &filter) {
+                with_app_mut(|app| {
+                    app.state.set_background_image(Some(path));
+                    if app.state.settings.ui_mode == UiMode::LiquidGlass && !app.state.is_hidden_to_tray {
+                        render_glass(app);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u32;
             with_app_mut(|app| match id {
@@ -537,7 +672,6 @@ unsafe extern "system" fn wnd_proc(
                 }
             });
             unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_TELEMETRY);
                 let _ = KillTimer(Some(hwnd), TIMER_ANIMATION);
                 PostQuitMessage(0);
             }
@@ -565,15 +699,18 @@ fn apply_action(app: &mut AppRuntime, action: UiAction) {
         UiAction::SelectTheme(id) => {
             app.state.settings.theme_id = id;
             app.state.save();
+            sync_window_chrome(app.hwnd, &app.state);
         }
         UiAction::TogglePolarity => {
             app.state.settings.is_light_theme = !app.state.settings.is_light_theme;
             app.state.save();
+            sync_window_chrome(app.hwnd, &app.state);
         }
         UiAction::ToggleWeatherAnim => {
             app.state.settings.weather_animation_enabled =
                 !app.state.settings.weather_animation_enabled;
             app.state.save();
+            sync_anim_timer(app);
         }
         UiAction::CycleLanguage => {
             let next = app.state.settings.language.cycle();
@@ -604,9 +741,6 @@ fn apply_action(app: &mut AppRuntime, action: UiAction) {
                 .telemetry
                 .set_poll_interval(PollInterval::from_ms(ms));
             app.state.save();
-            unsafe {
-                let _ = SetTimer(Some(app.hwnd), TIMER_TELEMETRY, ms as u32, None);
-            }
         }
         UiAction::ToggleMinimizeToTray => {
             app.state.settings.minimize_to_tray = !app.state.settings.minimize_to_tray;
@@ -632,7 +766,7 @@ fn apply_action(app: &mut AppRuntime, action: UiAction) {
             app.tray.update(&app.state);
         }
         UiAction::ResetMinMax => {
-            app.state.telemetry.tree_mut().reset_all_min_max();
+            app.state.telemetry.reset_all_min_max();
         }
         UiAction::HideToTray => {
             unsafe {
@@ -659,6 +793,89 @@ fn apply_action(app: &mut AppRuntime, action: UiAction) {
         UiAction::ResetOverviewDefaults => {
             app.state.reset_overview_defaults();
         }
+        UiAction::SetPeripheralTransport(dev_id, mode) => {
+            app.state.set_peripheral_transport(&dev_id, mode);
+            app.tray.update(&app.state);
+        }
+        UiAction::RefreshPeripherals => {
+            app.state.telemetry.force_refresh_peripherals();
+            app.tray.update(&app.state);
+        }
+        UiAction::CreateCustomTheme => {
+            let _ = app.state.create_custom_theme();
+            sync_window_chrome(app.hwnd, &app.state);
+        }
+        UiAction::DeleteCustomTheme(id) => {
+            app.state.delete_custom_theme(&id);
+            sync_window_chrome(app.hwnd, &app.state);
+        }
+        UiAction::ToggleThemeEditor(id) => {
+            if app.state.theme_editor_id.as_deref() == Some(id.as_str()) {
+                app.state.theme_editor_id = None;
+            } else {
+                app.state.theme_editor_id = Some(id);
+            }
+        }
+        UiAction::ImportThemeDialog => {
+            unsafe {
+                let _ = PostMessageW(Some(app.hwnd), WM_APP_IMPORT_THEME, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        UiAction::ExportThemeDialog(id) => {
+            app.state.pending_export_theme_id = id;
+            unsafe {
+                let _ = PostMessageW(Some(app.hwnd), WM_APP_EXPORT_THEME, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        UiAction::PickBackgroundImageDialog => {
+            unsafe {
+                let _ = PostMessageW(Some(app.hwnd), WM_APP_PICK_BG_IMAGE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        UiAction::ClearBackgroundImage => {
+            app.state.set_background_image(None);
+        }
+        UiAction::SetBackgroundOpacity(pct) => {
+            app.state.set_background_opacity(pct);
+        }
+        UiAction::SetCustomThemeAccent(id, hex) => {
+            app.state.update_custom_theme(&id, |ct| {
+                ct.accent_primary = hex;
+            });
+            sync_window_chrome(app.hwnd, &app.state);
+        }
+        UiAction::SetCustomThemeBg(id, hex) => {
+            let is_light = hwmon_themes::parse_hex_color(&hex)
+                .map(|c| (0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32) > 140.0)
+                .unwrap_or(app.state.settings.is_light_theme);
+            app.state.settings.is_light_theme = is_light;
+            app.state.update_custom_theme(&id, |ct| {
+                ct.background_color = hex;
+                ct.is_light = is_light;
+            });
+            sync_window_chrome(app.hwnd, &app.state);
+        }
+        UiAction::SetCustomThemeWeather(id, effect) => {
+            app.state.set_custom_weather(&id, effect);
+        }
+        UiAction::SetCustomThemeOpacity(id, op) => {
+            app.state.update_custom_theme(&id, |ct| {
+                ct.card_opacity = op;
+            });
+        }
+        UiAction::CycleCustomThemeName(id) => {
+            app.state.cycle_custom_theme_name(&id);
+        }
+        UiAction::ToggleStartup => {
+            app.state.toggle_windows_startup();
+        }
+        UiAction::SetSensorsStarredTab(starred) => {
+            app.state.sensors_starred_only = starred;
+            app.state.scroll_y = 0.0;
+        }
     }
 
     if !app.state.is_hidden_to_tray {
@@ -680,6 +897,106 @@ fn render_glass(app: &mut AppRuntime) {
     app.glass = glass;
 }
 
+fn sync_window_chrome(hwnd: HWND, state: &AppState) {
+    let dark_mode: i32 = if state.settings.is_light_theme { 0 } else { 1 };
+    let pal = state.resolved_palette();
+    let caption_col = COLORREF(pal.window_bg_top.to_colorref());
+    let text_col = COLORREF(pal.primary_text.to_colorref());
+    let border_col = COLORREF(pal.control_border.to_colorref());
+
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_mode as *const i32 as *const _,
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption_col as *const COLORREF as *const _,
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            &text_col as *const COLORREF as *const _,
+            size_of::<COLORREF>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_col as *const COLORREF as *const _,
+            size_of::<COLORREF>() as u32,
+        );
+    }
+}
+
+fn open_file_dialog_w(hwnd: HWND, title: &str, filter_utf16: &[u16]) -> Option<String> {
+    let mut path_buf = [0u16; 1024];
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter_utf16.as_ptr()),
+        lpstrFile: windows::core::PWSTR(path_buf.as_mut_ptr()),
+        nMaxFile: path_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn).as_bool() } {
+        let end = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+        Some(String::from_utf16_lossy(&path_buf[..end]))
+    } else {
+        None
+    }
+}
+
+fn save_file_dialog_w(
+    hwnd: HWND,
+    title: &str,
+    filter_utf16: &[u16],
+    default_name: &str,
+) -> Option<String> {
+    let mut path_buf = [0u16; 1024];
+    for (i, ch) in default_name.encode_utf16().take(path_buf.len() - 1).enumerate() {
+        path_buf[i] = ch;
+    }
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let def_ext = w!("json");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter_utf16.as_ptr()),
+        lpstrFile: windows::core::PWSTR(path_buf.as_mut_ptr()),
+        nMaxFile: path_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        lpstrDefExt: def_ext,
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut ofn).as_bool() } {
+        let end = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+        Some(String::from_utf16_lossy(&path_buf[..end]))
+    } else {
+        None
+    }
+}
+
+fn sync_anim_timer(app: &AppRuntime) {
+    let want = !app.state.is_hidden_to_tray
+        && app.state.settings.ui_mode == UiMode::LiquidGlass
+        && app.state.settings.weather_animation_enabled;
+    unsafe {
+        if want {
+            let _ = SetTimer(Some(app.hwnd), TIMER_ANIMATION, ANIM_INTERVAL_MS, None);
+        } else {
+            let _ = KillTimer(Some(app.hwnd), TIMER_ANIMATION);
+        }
+    }
+}
+
 fn switch_ui_mode_inner(app: &mut AppRuntime, mode: UiMode) {
     match mode {
         UiMode::Minimal => {
@@ -694,9 +1011,7 @@ fn switch_ui_mode_inner(app: &mut AppRuntime, mode: UiMode) {
         UiMode::LiquidGlass => {
             app.minimal.unmount();
             if !app.state.is_hidden_to_tray {
-                unsafe {
-                    let _ = SetTimer(Some(app.hwnd), TIMER_ANIMATION, ANIM_INTERVAL_MS, None);
-                }
+                sync_anim_timer(app);
                 render_glass(app);
             }
         }
@@ -726,12 +1041,11 @@ fn restore_from_tray_inner(app: &mut AppRuntime) {
         let _ = ShowWindow(app.hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(app.hwnd);
     }
+    sync_window_chrome(app.hwnd, &app.state);
     match app.state.settings.ui_mode {
         UiMode::Minimal => app.minimal.mount(&app.state),
         UiMode::LiquidGlass => {
-            unsafe {
-                let _ = SetTimer(Some(app.hwnd), TIMER_ANIMATION, ANIM_INTERVAL_MS, None);
-            }
+            sync_anim_timer(app);
             render_glass(app);
         }
     }

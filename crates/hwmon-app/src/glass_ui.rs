@@ -1,12 +1,13 @@
 use crate::app_state::{ActivePage, AppState, HitRegion, UiAction};
+use hwmon_core::peripherals::{CapabilitySupport, PeripheralKind, TransportPreference};
 use hwmon_core::{SensorGroup, SensorNode};
 use hwmon_themes::{
-    ArgbColor, LanguagePreference, PARTICLE_POOL_SIZE, ParticleShape, PathCmd, THEMES,
-    ThemeSurfacePalette, UiMode, compute_ambient_orbs, parse_svg_path, paths, tr, ui_strings,
-    weather_icon_path,
+    ArgbColor, LanguagePreference, PARTICLE_POOL_SIZE, ParticleShape, PathCmd,
+    PeripheralTransportOverride, THEMES, ThemeSurfacePalette, UiMode, compute_ambient_orbs,
+    parse_hex_color, parse_svg_path, paths, tr, ui_strings, weather_icon_path,
 };
 use std::collections::HashMap;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{GENERIC_READ, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -17,7 +18,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
     ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush,
 };
@@ -30,8 +31,13 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapInterpolationModeFant, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2 as D2D_POINT_2F};
 
 const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899_000Cu32 as i32;
@@ -68,6 +74,11 @@ pub struct LiquidGlassUi {
     brush: Option<ID2D1SolidColorBrush>,
     orb_layer_bmp: Option<ID2D1Bitmap>,
     orb_pixels: Vec<u8>,
+    last_orb_bucket: u64,
+    last_orb_theme: (String, bool),
+    bg_image_bmp: Option<ID2D1Bitmap>,
+    bg_image_size: (u32, u32),
+    loaded_bg_path: Option<String>,
 }
 
 impl LiquidGlassUi {
@@ -96,6 +107,15 @@ impl LiquidGlassUi {
             paths::GRID_ALL,
             paths::CHART_LINE,
             paths::TRANSLATE,
+            paths::PERIPHERALS,
+            paths::MOUSE,
+            paths::KEYBOARD,
+            paths::HEADPHONES,
+            paths::MICROPHONE,
+            paths::BLUETOOTH,
+            paths::USB_CABLE,
+            paths::RADIO_WAVE,
+            paths::BATTERY_SMALL,
         ] {
             if let Ok(g) = build_svg_geometry(&d2d_factory, path_str) {
                 icon_cache.insert(path_str, g);
@@ -133,10 +153,17 @@ impl LiquidGlassUi {
             brush: None,
             orb_layer_bmp: None,
             orb_pixels: vec![0u8; ORB_TEX_W * ORB_TEX_H * 4],
+            last_orb_bucket: u64::MAX,
+            last_orb_theme: (String::new(), false),
+            bg_image_bmp: None,
+            bg_image_size: (0, 0),
+            loaded_bg_path: None,
         })
     }
 
     pub fn release_gpu_resources(&mut self) {
+        self.bg_image_bmp = None;
+        self.loaded_bg_path = None;
         self.orb_layer_bmp = None;
         self.brush = None;
         self.rt = None;
@@ -166,7 +193,7 @@ impl LiquidGlassUi {
         let height = (rc.bottom - rc.top).max(1) as u32;
 
         let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -205,9 +232,25 @@ impl LiquidGlassUi {
             state.weather.update(elapsed, w, h);
         }
 
-        let theme = state.theme();
         let is_light = state.settings.is_light_theme;
-        let pal = *theme.palette(is_light);
+        let pal = state.resolved_palette();
+        let active_theme_id = state.settings.theme_id.clone();
+        let (bg_path_opt, bg_opacity_pct) = {
+            let (p, op) = state.resolved_background_image();
+            (p.map(str::to_string), op)
+        };
+        if self.loaded_bg_path != bg_path_opt {
+            self.bg_image_bmp = bg_path_opt
+                .as_deref()
+                .and_then(|path| load_wic_d2d_bitmap(&rt, path));
+            if let Some(bmp) = &self.bg_image_bmp {
+                let sz = unsafe { bmp.GetPixelSize() };
+                self.bg_image_size = (sz.width.max(1), sz.height.max(1));
+            } else {
+                self.bg_image_size = (0, 0);
+            }
+            self.loaded_bg_path = bg_path_opt;
+        }
         state.hits.clear();
 
         unsafe {
@@ -216,18 +259,26 @@ impl LiquidGlassUi {
             rt.Clear(Some(&d2d_color(pal.window_bg_top)));
         }
 
-        // 1. Ambient Orbs Layer (4 softly moving radial spheres composited into a low-res offscreen texture)
+        // 1. Ambient Orbs Layer (throttled CPU gradient upload + GPU compositing)
         if state.settings.weather_animation_enabled {
-            let orbs = compute_ambient_orbs(&pal, elapsed, w as f64, h as f64);
             if let Some(bmp) = &self.orb_layer_bmp {
-                render_orbs_to_bitmap(
-                    bmp,
-                    &mut self.orb_pixels,
-                    pal.window_bg_top,
-                    &orbs,
-                    w,
-                    h,
-                );
+                let bucket = (elapsed * 7.0) as u64; // ~140ms cadence for slow-moving blurred orbs
+                if self.last_orb_bucket != bucket
+                    || self.last_orb_theme.0 != active_theme_id
+                    || self.last_orb_theme.1 != is_light
+                {
+                    let orbs = compute_ambient_orbs(&pal, elapsed, w as f64, h as f64);
+                    render_orbs_to_bitmap(
+                        bmp,
+                        &mut self.orb_pixels,
+                        pal.window_bg_top,
+                        &orbs,
+                        w,
+                        h,
+                    );
+                    self.last_orb_bucket = bucket;
+                    self.last_orb_theme = (active_theme_id, is_light);
+                }
                 let dst = D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
@@ -243,6 +294,27 @@ impl LiquidGlassUi {
                         None,
                     );
                 }
+            }
+        }
+
+        // 1b. Optional User Background Wallpaper (aspect-fill cover behind cards)
+        if let Some(bg_bmp) = &self.bg_image_bmp {
+            let src = compute_cover_crop(self.bg_image_size.0, self.bg_image_size.1, w, h);
+            let dst = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: w,
+                bottom: h,
+            };
+            let op = (bg_opacity_pct.clamp(15, 100) as f32) / 100.0;
+            unsafe {
+                rt.DrawBitmap(
+                    bg_bmp,
+                    Some(&dst),
+                    op,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                );
             }
         }
 
@@ -286,6 +358,7 @@ impl LiquidGlassUi {
         let total_content_h = match state.active_page {
             ActivePage::Overview => self.draw_overview(&rt, &brush, state, &pal, content_x, pad - state.scroll_y, content_w),
             ActivePage::Sensors => self.draw_sensors(&rt, &brush, state, &pal, content_x, pad - state.scroll_y, content_w),
+            ActivePage::Peripherals => self.draw_peripherals(&rt, &brush, state, &pal, content_x, pad - state.scroll_y, content_w),
             ActivePage::Charts => self.draw_charts(&rt, &brush, state, &pal, content_x, pad - state.scroll_y, content_w),
             ActivePage::Themes => self.draw_themes(&rt, &brush, state, &pal, content_x, pad - state.scroll_y, content_w),
             ActivePage::Settings => self.draw_settings(&rt, &brush, state, &pal, content_x, pad - state.scroll_y, content_w),
@@ -364,6 +437,7 @@ impl LiquidGlassUi {
         let nav_items = [
             (ActivePage::Overview, s.nav_overview, paths::GRID_ALL),
             (ActivePage::Sensors, s.nav_sensors, paths::THERMOMETER),
+            (ActivePage::Peripherals, s.nav_peripherals, paths::PERIPHERALS),
             (ActivePage::Charts, s.nav_charts, paths::CHART_LINE),
             (ActivePage::Themes, s.nav_themes, paths::PALETTE),
             (ActivePage::Settings, s.nav_settings, paths::DIAGNOSTICS),
@@ -529,7 +603,7 @@ impl LiquidGlassUi {
                 sub_parts.push(format!("{}: {:.2} {}", tr(en, "Аптайм", "Uptime"), up, tr(en, "ч", "h")));
             }
         }
-        sub_parts.push(state.theme().name(en).to_string());
+        sub_parts.push(state.resolved_theme_name().to_string());
         let subtitle = sub_parts.join("  ·  ");
         draw_text(rt, brush, &self.fmt_small, &subtitle, x + 18.0, cy + 36.0, w - 390.0, 20.0, pal.secondary_text);
 
@@ -589,8 +663,8 @@ impl LiquidGlassUi {
         if ov.show_header_theme_badge {
             let badge_w = 200.0;
             draw_pill(rt, brush, x + w - badge_w - 14.0, cy + 16.0, badge_w, 32.0, 10.0, pal.speed_badge_bg, pal.glass_inner_border);
-            self.draw_icon(rt, brush, weather_icon_path(state.theme().weather_effect), x + w - badge_w - 4.0, cy + 23.0, 18.0, pal.accent_secondary);
-            draw_text(rt, brush, &self.fmt_small, state.theme().weather_label(en), x + w - badge_w + 20.0, cy + 24.0, badge_w - 40.0, 20.0, pal.primary_text);
+            self.draw_icon(rt, brush, weather_icon_path(state.resolved_weather_effect()), x + w - badge_w - 4.0, cy + 23.0, 18.0, pal.accent_secondary);
+            draw_text(rt, brush, &self.fmt_small, state.resolved_weather_label(), x + w - badge_w + 20.0, cy + 24.0, badge_w - 40.0, 20.0, pal.primary_text);
         }
         cy += 78.0;
 
@@ -1171,22 +1245,54 @@ impl LiquidGlassUi {
         let s = ui_strings(en);
         let mut cy = y;
 
-        // Top toolbar strip
-        draw_glass_card(rt, brush, pal, x, cy, w, 46.0, 12.0);
-        draw_text(rt, brush, &self.fmt_heading, s.nav_sensors, x + 16.0, cy + 10.0, 200.0, 26.0, pal.primary_text);
+        // Top toolbar strip with All / Starred sub-tabs
+        draw_glass_card(rt, brush, pal, x, cy, w, 48.0, 12.0);
+        draw_text(rt, brush, &self.fmt_heading, s.nav_sensors, x + 16.0, cy + 11.0, 130.0, 26.0, pal.primary_text);
+
+        let starred_count = state.settings.overview.custom_sensors.len();
+        let tab_specs = [
+            (false, tr(en, "Все датчики", "All Sensors").to_string()),
+            (true, format!("★ {} ({starred_count})", tr(en, "Избранные", "Starred"))),
+        ];
+        let mut tx = x + 150.0;
+        for (is_starred_tab, t_lbl) in tab_specs {
+            let active = state.sensors_starred_only == is_starred_tab;
+            let tw = 158.0;
+            state.hits.push(HitRegion {
+                x: tx,
+                y: cy + 9.0,
+                w: tw,
+                h: 30.0,
+                action: UiAction::SetSensorsStarredTab(is_starred_tab),
+            });
+            draw_pill(
+                rt,
+                brush,
+                tx,
+                cy + 9.0,
+                tw,
+                30.0,
+                8.0,
+                if active { pal.active_tab_bg } else { pal.control_bg },
+                if active { pal.active_tab_border } else { pal.control_border },
+            );
+            draw_text(rt, brush, &self.fmt_center_bold, &t_lbl, tx, cy + 9.0, tw, 30.0, pal.primary_text);
+            tx += tw + 10.0;
+        }
+
         let rst_x = x + w - 146.0;
         let hit_idx = state.hits.len();
         state.hits.push(HitRegion {
             x: rst_x,
-            y: cy + 8.0,
+            y: cy + 9.0,
             w: 132.0,
             h: 30.0,
             action: UiAction::ResetMinMax,
         });
         let hov = state.hovered_hit == Some(hit_idx);
-        draw_pill(rt, brush, rst_x, cy + 8.0, 132.0, 30.0, 8.0, if hov { pal.control_hover_bg } else { pal.secondary_btn_bg }, pal.control_border);
-        draw_text(rt, brush, &self.fmt_center_bold, s.reset_minmax, rst_x, cy + 8.0, 132.0, 30.0, pal.primary_text);
-        cy += 58.0;
+        draw_pill(rt, brush, rst_x, cy + 9.0, 132.0, 30.0, 8.0, if hov { pal.control_hover_bg } else { pal.secondary_btn_bg }, pal.control_border);
+        draw_text(rt, brush, &self.fmt_center_bold, s.reset_minmax, rst_x, cy + 9.0, 132.0, 30.0, pal.primary_text);
+        cy += 60.0;
 
         // Table Header
         draw_pill(rt, brush, x, cy, w, 30.0, 8.0, pal.grid_header_bg, pal.glass_inner_border);
@@ -1202,8 +1308,36 @@ impl LiquidGlassUi {
 
         let roots = state.telemetry.tree().roots.clone();
         let mut row_idx = 0usize;
-        for root in &roots {
-            cy = self.draw_sensor_group_rows(rt, brush, state, pal, root, x, cy, w, 0, &mut row_idx);
+        if state.sensors_starred_only {
+            let mut starred_nodes = Vec::new();
+            collect_starred_nodes(&roots, state, &mut starred_nodes);
+            if starred_nodes.is_empty() {
+                draw_glass_card(rt, brush, pal, x, cy, w, 74.0, 12.0);
+                draw_text(
+                    rt,
+                    brush,
+                    &self.fmt_body,
+                    tr(
+                        en,
+                        "Нет избранных датчиков. Нажмите «+ ☆» напротив нужных параметров во вкладке «Все датчики».",
+                        "No starred sensors yet. Click \"+ ☆\" next to any sensor in \"All Sensors\" to pin it here.",
+                    ),
+                    x + 18.0,
+                    cy + 20.0,
+                    w - 36.0,
+                    32.0,
+                    pal.secondary_text,
+                );
+                cy += 84.0;
+            } else {
+                for node in &starred_nodes {
+                    cy = self.draw_single_sensor_row(rt, brush, state, pal, node, x, cy, w, 0.0, &mut row_idx);
+                }
+            }
+        } else {
+            for root in &roots {
+                cy = self.draw_sensor_group_rows(rt, brush, state, pal, root, x, cy, w, 0, &mut row_idx);
+            }
         }
 
         // Selected Sparkline preview at bottom if numeric
@@ -1273,80 +1407,118 @@ impl LiquidGlassUi {
             return cy;
         }
 
-        let col_cur_x = x + w - 405.0;
-        let col_min_x = x + w - 295.0;
-        let col_max_x = x + w - 185.0;
-        let pin_x = x + w - 78.0;
-
         for s in &g.sensors {
-            let selected = state.selected_sensor_id == s.id;
-            let hit_idx = state.hits.len();
-            if s.value.is_some() {
-                state.hits.push(HitRegion {
-                    x,
-                    y: cy,
-                    w: w - 86.0,
-                    h: 24.0,
-                    action: UiAction::SelectSensor(s.id.clone()),
-                });
-            }
-            let is_hov = state.hovered_hit == Some(hit_idx);
-            if selected {
-                draw_pill(rt, brush, x, cy, w, 24.0, 5.0, pal.item_selected, pal.active_tab_border);
-            } else if is_hov && s.value.is_some() {
-                draw_pill(rt, brush, x, cy, w, 24.0, 5.0, pal.item_hover, ArgbColor::argb(0, 0, 0, 0));
-            } else if *row_idx % 2 == 1 {
-                draw_pill(rt, brush, x, cy, w, 24.0, 4.0, pal.grid_alt_row, ArgbColor::argb(0, 0, 0, 0));
-            }
-            *row_idx += 1;
-
-            draw_text(rt, brush, &self.fmt_body, s.name(state.is_english), x + 22.0 + indent, cy, w - 435.0 - indent, 24.0, pal.primary_text);
-            if let Some(v) = &s.value {
-                draw_text(rt, brush, &self.fmt_value_right, &v.format_current(state.is_english), col_cur_x, cy, 100.0, 24.0, pal.primary_text);
-                draw_text(rt, brush, &self.fmt_value_right, &v.format_min(state.is_english), col_min_x, cy, 100.0, 24.0, pal.secondary_text);
-                draw_text(rt, brush, &self.fmt_value_right, &v.format_max(state.is_english), col_max_x, cy, 95.0, 24.0, pal.secondary_text);
-            } else if let Some(txt) = &s.text_value {
-                draw_text(rt, brush, &self.fmt_value_right, txt, col_cur_x - 100.0, cy, 305.0, 24.0, pal.secondary_text);
-            }
-
-            let pinned_ov = state.is_overview_custom_sensor(&s.id);
-            let pin_hit = state.hits.len();
-            state.hits.push(HitRegion {
-                x: pin_x,
-                y: cy + 2.0,
-                w: 70.0,
-                h: 20.0,
-                action: UiAction::ToggleOverviewCustomSensor(s.id.clone()),
-            });
-            let pin_hov = state.hovered_hit == Some(pin_hit);
-            draw_pill(
-                rt,
-                brush,
-                pin_x,
-                cy + 2.0,
-                70.0,
-                20.0,
-                5.0,
-                if pinned_ov { pal.active_tab_bg } else if pin_hov { pal.control_hover_bg } else { pal.secondary_btn_bg },
-                if pinned_ov { pal.active_tab_border } else { pal.control_border },
-            );
-            draw_text(
-                rt,
-                brush,
-                &self.fmt_center_bold,
-                if pinned_ov { "★" } else { "+ ☆" },
-                pin_x,
-                cy + 2.0,
-                70.0,
-                20.0,
-                pal.primary_text,
-            );
-            cy += 25.0;
+            cy = self.draw_single_sensor_row(rt, brush, state, pal, s, x, cy, w, indent, row_idx);
         }
 
         for c in &g.children {
             cy = self.draw_sensor_group_rows(rt, brush, state, pal, c, x, cy, w, depth + 1, row_idx);
         }
+        cy
+    }
+
+    fn draw_single_sensor_row(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &mut AppState,
+        pal: &ThemeSurfacePalette,
+        s: &SensorNode,
+        x: f32,
+        mut cy: f32,
+        w: f32,
+        indent: f32,
+        row_idx: &mut usize,
+    ) -> f32 {
+        let col_cur_x = x + w - 405.0;
+        let col_min_x = x + w - 295.0;
+        let col_max_x = x + w - 185.0;
+        let pin_x = x + w - 78.0;
+
+        let name_w = if s.text_value.is_some() {
+            180.0f32.min(w - 380.0 - indent).max(110.0)
+        } else {
+            (w - 435.0 - indent).max(120.0)
+        };
+        let txt_x = (x + 28.0 + indent + name_w).min(col_cur_x - 100.0);
+        let txt_w = (pin_x - 12.0 - txt_x).max(240.0);
+        let est_lines = if let Some(txt) = &s.text_value {
+            let chars = txt.chars().count() as f32;
+            let cpl = (txt_w / 6.6).max(20.0);
+            (chars / cpl).ceil().max(1.0) as usize
+        } else {
+            1
+        };
+        let row_h = if est_lines > 1 {
+            8.0 + (est_lines as f32) * 16.0
+        } else {
+            24.0
+        };
+
+        let selected = state.selected_sensor_id == s.id;
+        let hit_idx = state.hits.len();
+        if s.value.is_some() {
+            state.hits.push(HitRegion {
+                x,
+                y: cy,
+                w: w - 86.0,
+                h: row_h,
+                action: UiAction::SelectSensor(s.id.clone()),
+            });
+        }
+        let is_hov = state.hovered_hit == Some(hit_idx);
+        if selected {
+            draw_pill(rt, brush, x, cy, w, row_h, 5.0, pal.item_selected, pal.active_tab_border);
+        } else if is_hov && s.value.is_some() {
+            draw_pill(rt, brush, x, cy, w, row_h, 5.0, pal.item_hover, ArgbColor::argb(0, 0, 0, 0));
+        } else if *row_idx % 2 == 1 {
+            draw_pill(rt, brush, x, cy, w, row_h, 4.0, pal.grid_alt_row, ArgbColor::argb(0, 0, 0, 0));
+        }
+        *row_idx += 1;
+
+        draw_text(rt, brush, &self.fmt_body, s.name(state.is_english), x + 22.0 + indent, cy, name_w, row_h, pal.primary_text);
+        if let Some(v) = &s.value {
+            draw_text(rt, brush, &self.fmt_value_right, &v.format_current(state.is_english), col_cur_x, cy, 100.0, row_h, pal.primary_text);
+            draw_text(rt, brush, &self.fmt_value_right, &v.format_min(state.is_english), col_min_x, cy, 100.0, row_h, pal.secondary_text);
+            draw_text(rt, brush, &self.fmt_value_right, &v.format_max(state.is_english), col_max_x, cy, 95.0, row_h, pal.secondary_text);
+        } else if let Some(txt) = &s.text_value {
+            draw_text(rt, brush, &self.fmt_value_right, txt, txt_x, cy, txt_w, row_h, pal.secondary_text);
+        }
+
+        let pin_y = cy + (row_h - 20.0) * 0.5;
+        let pinned_ov = state.is_overview_custom_sensor(&s.id);
+        let pin_hit = state.hits.len();
+        state.hits.push(HitRegion {
+            x: pin_x,
+            y: pin_y,
+            w: 70.0,
+            h: 20.0,
+            action: UiAction::ToggleOverviewCustomSensor(s.id.clone()),
+        });
+        let pin_hov = state.hovered_hit == Some(pin_hit);
+        draw_pill(
+            rt,
+            brush,
+            pin_x,
+            pin_y,
+            70.0,
+            20.0,
+            5.0,
+            if pinned_ov { pal.active_tab_bg } else if pin_hov { pal.control_hover_bg } else { pal.secondary_btn_bg },
+            if pinned_ov { pal.active_tab_border } else { pal.control_border },
+        );
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_center_bold,
+            if pinned_ov { "★" } else { "+ ☆" },
+            pin_x,
+            pin_y,
+            70.0,
+            20.0,
+            pal.primary_text,
+        );
+        cy += row_h + 1.0;
         cy
     }
 
@@ -1481,9 +1653,19 @@ impl LiquidGlassUi {
         let s = ui_strings(en);
         let mut cy = y;
 
-        // Top controls bar: Polarity + Weather animation toggle
+        // Top controls bar: Title + Dark/Light + Weather toggle
         draw_glass_card(rt, brush, pal, x, cy, w, 58.0, 14.0);
-        draw_text(rt, brush, &self.fmt_title, tr(en, "Темы Liquid Glass (13)", "Liquid Glass Themes (13)"), x + 16.0, cy + 14.0, 260.0, 30.0, pal.primary_text);
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_title,
+            tr(en, "Темы и оформление", "Themes & Appearance"),
+            x + 16.0,
+            cy + 14.0,
+            260.0,
+            30.0,
+            pal.primary_text,
+        );
 
         // Dark/Light button
         let pol_x = x + w - 350.0;
@@ -1495,13 +1677,40 @@ impl LiquidGlassUi {
             h: 32.0,
             action: UiAction::TogglePolarity,
         });
-        draw_pill(rt, brush, pol_x, cy + 13.0, 120.0, 32.0, 9.0, if state.hovered_hit == Some(hit_pol) { pal.control_hover_bg } else { pal.secondary_btn_bg }, pal.control_border);
-        self.draw_icon(rt, brush, if state.settings.is_light_theme { paths::SUN } else { paths::MOON }, pol_x + 10.0, cy + 21.0, 16.0, pal.accent_secondary);
-        draw_text(rt, brush, &self.fmt_small, if state.settings.is_light_theme { s.theme_polarity_light } else { s.theme_polarity_dark }, pol_x + 32.0, cy + 21.0, 80.0, 20.0, pal.primary_text);
+        draw_pill(
+            rt,
+            brush,
+            pol_x,
+            cy + 13.0,
+            120.0,
+            32.0,
+            9.0,
+            if state.hovered_hit == Some(hit_pol) { pal.control_hover_bg } else { pal.secondary_btn_bg },
+            pal.control_border,
+        );
+        self.draw_icon(
+            rt,
+            brush,
+            if state.settings.is_light_theme { paths::SUN } else { paths::MOON },
+            pol_x + 10.0,
+            cy + 21.0,
+            16.0,
+            pal.accent_secondary,
+        );
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_small,
+            if state.settings.is_light_theme { s.theme_polarity_light } else { s.theme_polarity_dark },
+            pol_x + 32.0,
+            cy + 21.0,
+            80.0,
+            20.0,
+            pal.primary_text,
+        );
 
         // Weather animation checkbox pill
         let wx = x + w - 218.0;
-        let _hit_w = state.hits.len();
         state.hits.push(HitRegion {
             x: wx,
             y: cy + 13.0,
@@ -1510,13 +1719,311 @@ impl LiquidGlassUi {
             action: UiAction::ToggleWeatherAnim,
         });
         let w_on = state.settings.weather_animation_enabled;
-        draw_pill(rt, brush, wx, cy + 13.0, 204.0, 32.0, 9.0, if w_on { pal.active_tab_bg } else { pal.control_bg }, if w_on { pal.active_tab_border } else { pal.control_border });
-        draw_text(rt, brush, &self.fmt_center_bold, &format!("{} {}", if w_on { "✓" } else { "○" }, s.weather_anim_label), wx + 6.0, cy + 13.0, 192.0, 32.0, pal.primary_text);
-        cy += 72.0;
+        draw_pill(
+            rt,
+            brush,
+            wx,
+            cy + 13.0,
+            204.0,
+            32.0,
+            9.0,
+            if w_on { pal.active_tab_bg } else { pal.control_bg },
+            if w_on { pal.active_tab_border } else { pal.control_border },
+        );
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_center_bold,
+            &format!("{} {}", if w_on { "✓" } else { "○" }, s.weather_anim_label),
+            wx + 6.0,
+            cy + 13.0,
+            192.0,
+            32.0,
+            pal.primary_text,
+        );
+        cy += 68.0;
 
+        // Custom Theme Actions + Wallpaper Card
+        draw_glass_card(rt, brush, pal, x, cy, w, 106.0, 14.0);
+        let btn_specs = [
+            (tr(en, "+ Создать тему", "+ Create Theme"), 142.0f32, UiAction::CreateCustomTheme),
+            (tr(en, "Импорт JSON", "Import JSON"), 118.0, UiAction::ImportThemeDialog),
+            (tr(en, "Экспорт темы", "Export Theme"), 126.0, UiAction::ExportThemeDialog(None)),
+            (tr(en, "Картинка фона", "Load Wallpaper"), 142.0, UiAction::PickBackgroundImageDialog),
+        ];
+        let mut bx = x + 16.0;
+        for (lbl, bw, act) in btn_specs {
+            let hit_i = state.hits.len();
+            state.hits.push(HitRegion {
+                x: bx,
+                y: cy + 14.0,
+                w: bw,
+                h: 32.0,
+                action: act,
+            });
+            let hov = state.hovered_hit == Some(hit_i);
+            draw_pill(
+                rt,
+                brush,
+                bx,
+                cy + 14.0,
+                bw,
+                32.0,
+                9.0,
+                if hov { pal.control_hover_bg } else { pal.secondary_btn_bg },
+                pal.control_border,
+            );
+            draw_text(rt, brush, &self.fmt_center_bold, lbl, bx, cy + 14.0, bw, 32.0, pal.primary_text);
+            bx += bw + 10.0;
+        }
+
+        // Background image status & opacity row
+        let (bg_opt, bg_opacity) = {
+            let (p, op) = state.resolved_background_image();
+            (p.map(str::to_string), op)
+        };
+        if let Some(bg_path) = bg_opt {
+            let file_label = std::path::Path::new(&bg_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&bg_path);
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_small,
+                &format!("{}: {file_label}", tr(en, "Фон", "Wallpaper")),
+                x + 16.0,
+                cy + 64.0,
+                (w - 360.0).max(160.0),
+                20.0,
+                pal.accent_secondary,
+            );
+
+            let mut ox = x + w - 332.0;
+            for pct in [25u8, 50, 75, 100] {
+                let active = bg_opacity == pct || (bg_opacity.abs_diff(pct) <= 10 && pct == 50);
+                state.hits.push(HitRegion {
+                    x: ox,
+                    y: cy + 58.0,
+                    w: 52.0,
+                    h: 28.0,
+                    action: UiAction::SetBackgroundOpacity(pct),
+                });
+                draw_pill(
+                    rt,
+                    brush,
+                    ox,
+                    cy + 58.0,
+                    52.0,
+                    28.0,
+                    7.0,
+                    if active { pal.active_tab_bg } else { pal.control_bg },
+                    if active { pal.active_tab_border } else { pal.control_border },
+                );
+                draw_text(rt, brush, &self.fmt_small, &format!("{pct}%"), ox + 10.0, cy + 63.0, 38.0, 18.0, pal.primary_text);
+                ox += 56.0;
+            }
+            state.hits.push(HitRegion {
+                x: ox + 4.0,
+                y: cy + 58.0,
+                w: 88.0,
+                h: 28.0,
+                action: UiAction::ClearBackgroundImage,
+            });
+            draw_pill(
+                rt,
+                brush,
+                ox + 4.0,
+                cy + 58.0,
+                88.0,
+                28.0,
+                7.0,
+                pal.secondary_btn_bg,
+                ArgbColor::rgb(248, 113, 113).with_alpha(160),
+            );
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_center_bold,
+                tr(en, "Убрать фон", "Clear"),
+                ox + 4.0,
+                cy + 58.0,
+                88.0,
+                28.0,
+                pal.primary_text,
+            );
+        } else {
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_small,
+                tr(
+                    en,
+                    "Фон не выбран (PNG, JPG, BMP, WebP — оптимально 1920×1080 или 1600×1000, горизонтальное фото)",
+                    "No wallpaper selected (PNG, JPG, BMP, WebP — best 1920×1080 or 1600×1000 landscape)",
+                ),
+                x + 16.0,
+                cy + 64.0,
+                w - 32.0,
+                22.0,
+                pal.secondary_text,
+            );
+        }
+        cy += 118.0;
+
+        // Inline Custom Theme Studio Editor
+        if let Some(edit_id) = state.theme_editor_id.clone()
+            && let Some(ct) = state.settings.custom_themes.iter().find(|c| c.id == edit_id).cloned()
+        {
+            cy += self.draw_theme_studio(rt, brush, state, pal, &ct, x, cy, w);
+        }
+
+        // Custom Themes Section (if any)
+        let custom_list = state.settings.custom_themes.clone();
         let cols = if w >= 860.0 { 3 } else { 2 };
         let gap = 14.0;
         let card_w = (w - gap * (cols - 1) as f32) / cols as f32;
+
+        if !custom_list.is_empty() {
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_heading,
+                tr(en, "Пользовательские темы", "Custom Themes"),
+                x + 4.0,
+                cy,
+                320.0,
+                24.0,
+                pal.primary_text,
+            );
+            cy += 30.0;
+
+            let c_card_h = 112.0;
+            let mut col = 0usize;
+            for ct in &custom_list {
+                let cx = x + (col as f32) * (card_w + gap);
+                let active = ct.id == state.settings.theme_id;
+                let hit_idx = state.hits.len();
+                state.hits.push(HitRegion {
+                    x: cx,
+                    y: cy,
+                    w: card_w,
+                    h: c_card_h - 34.0,
+                    action: UiAction::SelectTheme(ct.id.clone()),
+                });
+                let hov = state.hovered_hit == Some(hit_idx);
+                let preview = ct.preview_colors();
+                draw_glass_card(rt, brush, pal, cx, cy, card_w, c_card_h, 14.0);
+                if active || hov {
+                    draw_pill(
+                        rt,
+                        brush,
+                        cx,
+                        cy,
+                        card_w,
+                        c_card_h,
+                        14.0,
+                        if active { pal.item_selected.with_alpha(55) } else { pal.item_hover.with_alpha(40) },
+                        if active { preview[0] } else { pal.control_hover_border },
+                    );
+                }
+
+                self.draw_icon(
+                    rt,
+                    brush,
+                    weather_icon_path(ct.parsed_weather()),
+                    cx + 14.0,
+                    cy + 14.0,
+                    22.0,
+                    preview[1],
+                );
+                draw_text(rt, brush, &self.fmt_heading, &ct.name, cx + 44.0, cy + 12.0, card_w - 110.0, 24.0, pal.primary_text);
+                for (di, col_dot) in preview.iter().enumerate() {
+                    let dx = cx + card_w - 58.0 + (di as f32) * 15.0;
+                    unsafe {
+                        brush.SetColor(&d2d_color(*col_dot));
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: dx, y: cy + 23.0 }, radiusX: 5.5, radiusY: 5.5 }, brush);
+                    }
+                }
+                draw_text(
+                    rt,
+                    brush,
+                    &self.fmt_small,
+                    &format!("{} {}%", tr(en, "Стекло:", "Glass:"), ct.card_opacity),
+                    cx + 44.0,
+                    cy + 38.0,
+                    card_w - 60.0,
+                    18.0,
+                    pal.secondary_text,
+                );
+
+                // Card action pills: Edit / Export / Delete
+                let ed_on = state.theme_editor_id.as_deref() == Some(ct.id.as_str());
+                let btn_y = cy + c_card_h - 36.0;
+                state.hits.push(HitRegion {
+                    x: cx + 12.0,
+                    y: btn_y,
+                    w: 96.0,
+                    h: 26.0,
+                    action: UiAction::ToggleThemeEditor(ct.id.clone()),
+                });
+                draw_pill(
+                    rt,
+                    brush,
+                    cx + 12.0,
+                    btn_y,
+                    96.0,
+                    26.0,
+                    7.0,
+                    if ed_on { pal.active_tab_bg } else { pal.control_bg },
+                    if ed_on { pal.active_tab_border } else { pal.control_border },
+                );
+                draw_text(rt, brush, &self.fmt_small, tr(en, "Настроить", "Customize"), cx + 22.0, btn_y + 4.0, 82.0, 18.0, pal.primary_text);
+
+                state.hits.push(HitRegion {
+                    x: cx + 114.0,
+                    y: btn_y,
+                    w: 72.0,
+                    h: 26.0,
+                    action: UiAction::ExportThemeDialog(Some(ct.id.clone())),
+                });
+                draw_pill(rt, brush, cx + 114.0, btn_y, 72.0, 26.0, 7.0, pal.control_bg, pal.control_border);
+                draw_text(rt, brush, &self.fmt_small, tr(en, "Экспорт", "Export"), cx + 122.0, btn_y + 4.0, 60.0, 18.0, pal.primary_text);
+
+                state.hits.push(HitRegion {
+                    x: cx + card_w - 42.0,
+                    y: btn_y,
+                    w: 30.0,
+                    h: 26.0,
+                    action: UiAction::DeleteCustomTheme(ct.id.clone()),
+                });
+                draw_pill(rt, brush, cx + card_w - 42.0, btn_y, 30.0, 26.0, 7.0, pal.control_bg, ArgbColor::rgb(248, 113, 113).with_alpha(150));
+                draw_text(rt, brush, &self.fmt_center_bold, "✕", cx + card_w - 42.0, btn_y, 30.0, 26.0, ArgbColor::rgb(248, 113, 113));
+
+                col += 1;
+                if col == cols {
+                    col = 0;
+                    cy += c_card_h + gap;
+                }
+            }
+            if col > 0 {
+                cy += c_card_h + gap;
+            }
+        }
+
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_heading,
+            tr(en, "Встроенные темы (13)", "Built-in Themes (13)"),
+            x + 4.0,
+            cy,
+            320.0,
+            24.0,
+            pal.primary_text,
+        );
+        cy += 30.0;
+
         let card_h = 128.0;
         let mut col = 0usize;
 
@@ -1575,6 +2082,199 @@ impl LiquidGlassUi {
         cy - y + 16.0
     }
 
+    fn draw_theme_studio(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &mut AppState,
+        pal: &ThemeSurfacePalette,
+        ct: &hwmon_themes::CustomThemeConfig,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        let en = state.is_english;
+        let studio_h = 266.0;
+        draw_glass_card(rt, brush, pal, x, y, w, studio_h, 14.0);
+
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_heading,
+            &format!("{}: {}", tr(en, "Конструктор темы", "Theme Studio"), ct.name),
+            x + 16.0,
+            y + 12.0,
+            w - 310.0,
+            24.0,
+            pal.primary_text,
+        );
+
+        // Name cycle, Export, Close Studio buttons
+        state.hits.push(HitRegion {
+            x: x + w - 284.0,
+            y: y + 10.0,
+            w: 112.0,
+            h: 28.0,
+            action: UiAction::CycleCustomThemeName(ct.id.clone()),
+        });
+        draw_pill(rt, brush, x + w - 284.0, y + 10.0, 112.0, 28.0, 7.0, pal.secondary_btn_bg, pal.control_border);
+        draw_text(rt, brush, &self.fmt_center_bold, tr(en, "Сменить имя", "Rename"), x + w - 284.0, y + 10.0, 112.0, 28.0, pal.primary_text);
+
+        state.hits.push(HitRegion {
+            x: x + w - 166.0,
+            y: y + 10.0,
+            w: 78.0,
+            h: 28.0,
+            action: UiAction::ExportThemeDialog(Some(ct.id.clone())),
+        });
+        draw_pill(rt, brush, x + w - 166.0, y + 10.0, 78.0, 28.0, 7.0, pal.secondary_btn_bg, pal.control_border);
+        draw_text(rt, brush, &self.fmt_center_bold, tr(en, "Экспорт", "Export"), x + w - 166.0, y + 10.0, 78.0, 28.0, pal.primary_text);
+
+        state.hits.push(HitRegion {
+            x: x + w - 82.0,
+            y: y + 10.0,
+            w: 68.0,
+            h: 28.0,
+            action: UiAction::ToggleThemeEditor(ct.id.clone()),
+        });
+        draw_pill(rt, brush, x + w - 82.0, y + 10.0, 68.0, 28.0, 7.0, pal.active_tab_bg, pal.active_tab_border);
+        draw_text(rt, brush, &self.fmt_center_bold, tr(en, "Готово", "Done"), x + w - 82.0, y + 10.0, 68.0, 28.0, pal.primary_text);
+
+        // Row 1: Accent Swatches
+        draw_text(rt, brush, &self.fmt_small, tr(en, "Акцент:", "Accent:"), x + 16.0, y + 52.0, 90.0, 18.0, pal.secondary_text);
+        let accents = [
+            "#38BDF8", "#10B981", "#F43F5E", "#A78BFA", "#F59E0B", "#06B6D4",
+            "#EF4444", "#84CC16", "#6366F1", "#EC4899", "#14B8A6", "#F8FAFC",
+        ];
+        for (i, hex) in accents.iter().enumerate() {
+            let sx = x + 114.0 + (i as f32) * 34.0;
+            if sx + 28.0 <= x + w - 14.0 {
+                let col = parse_hex_color(hex).unwrap_or(pal.accent_primary);
+                let active = ct.accent_primary.eq_ignore_ascii_case(hex);
+                state.hits.push(HitRegion {
+                    x: sx,
+                    y: y + 48.0,
+                    w: 28.0,
+                    h: 24.0,
+                    action: UiAction::SetCustomThemeAccent(ct.id.clone(), (*hex).to_string()),
+                });
+                draw_pill(
+                    rt,
+                    brush,
+                    sx,
+                    y + 48.0,
+                    28.0,
+                    24.0,
+                    6.0,
+                    col,
+                    if active { pal.primary_text } else { col.with_alpha(180) },
+                );
+            }
+        }
+
+        // Row 2: Background Swatches
+        draw_text(rt, brush, &self.fmt_small, tr(en, "Фон темы:", "Theme BG:"), x + 16.0, y + 86.0, 90.0, 18.0, pal.secondary_text);
+        let bgs = [
+            ("#0B1120", tr(en, "Полночь", "Midnight")),
+            ("#050608", tr(en, "Обсидиан", "Obsidian")),
+            ("#130924", tr(en, "Неон", "Violet")),
+            ("#061A14", tr(en, "Лес", "Forest")),
+            ("#041C24", tr(en, "Океан", "Teal")),
+            ("#1C0A10", tr(en, "Бордо", "Wine")),
+            ("#EEF4FB", tr(en, "Лёд", "Light")),
+            ("#F5F2EB", tr(en, "Бумага", "Paper")),
+        ];
+        for (i, (hex, lbl)) in bgs.iter().enumerate() {
+            let sx = x + 114.0 + (i as f32) * 74.0;
+            if sx + 68.0 <= x + w - 14.0 {
+                let col = parse_hex_color(hex).unwrap_or(pal.window_bg_top);
+                let active = ct.background_color.eq_ignore_ascii_case(hex);
+                let luma = 0.299 * col.r as f32 + 0.587 * col.g as f32 + 0.114 * col.b as f32;
+                let txt_col = if luma > 140.0 { ArgbColor::rgb(15, 23, 42) } else { ArgbColor::rgb(241, 245, 249) };
+                state.hits.push(HitRegion {
+                    x: sx,
+                    y: y + 82.0,
+                    w: 68.0,
+                    h: 24.0,
+                    action: UiAction::SetCustomThemeBg(ct.id.clone(), (*hex).to_string()),
+                });
+                draw_pill(
+                    rt,
+                    brush,
+                    sx,
+                    y + 82.0,
+                    68.0,
+                    24.0,
+                    6.0,
+                    col,
+                    if active { pal.accent_primary } else { pal.control_border },
+                );
+                draw_text(rt, brush, &self.fmt_small, lbl, sx + 6.0, y + 85.0, 56.0, 18.0, txt_col);
+            }
+        }
+
+        // Row 3: Glass Card Opacity
+        draw_text(rt, brush, &self.fmt_small, tr(en, "Стекло:", "Glass:"), x + 16.0, y + 120.0, 90.0, 18.0, pal.secondary_text);
+        for (i, op) in [40u8, 60, 75, 90].iter().enumerate() {
+            let ox = x + 114.0 + (i as f32) * 72.0;
+            let active = ct.card_opacity.abs_diff(*op) <= 5;
+            state.hits.push(HitRegion {
+                x: ox,
+                y: y + 116.0,
+                w: 64.0,
+                h: 26.0,
+                action: UiAction::SetCustomThemeOpacity(ct.id.clone(), *op),
+            });
+            draw_pill(
+                rt,
+                brush,
+                ox,
+                y + 116.0,
+                64.0,
+                26.0,
+                7.0,
+                if active { pal.active_tab_bg } else { pal.control_bg },
+                if active { pal.active_tab_border } else { pal.control_border },
+            );
+            draw_text(rt, brush, &self.fmt_small, &format!("{op}%"), ox + 16.0, y + 120.0, 44.0, 18.0, pal.primary_text);
+        }
+
+        // Row 4: Weather Effects
+        draw_text(rt, brush, &self.fmt_small, tr(en, "Погода:", "Effect:"), x + 16.0, y + 158.0, 90.0, 18.0, pal.secondary_text);
+        let cur_w = ct.parsed_weather();
+        for (i, def) in THEMES.iter().enumerate() {
+            let col_idx = i % 6;
+            let row_idx = i / 6;
+            let wx = x + 114.0 + (col_idx as f32) * 102.0;
+            let wy = y + 154.0 + (row_idx as f32) * 32.0;
+            if wx + 96.0 <= x + w - 12.0 {
+                let active = cur_w == def.weather_effect;
+                state.hits.push(HitRegion {
+                    x: wx,
+                    y: wy,
+                    w: 96.0,
+                    h: 26.0,
+                    action: UiAction::SetCustomThemeWeather(ct.id.clone(), def.weather_effect),
+                });
+                draw_pill(
+                    rt,
+                    brush,
+                    wx,
+                    wy,
+                    96.0,
+                    26.0,
+                    7.0,
+                    if active { pal.active_tab_bg } else { pal.control_bg },
+                    if active { pal.active_tab_border } else { pal.control_border },
+                );
+                self.draw_icon(rt, brush, weather_icon_path(def.weather_effect), wx + 6.0, wy + 5.0, 15.0, pal.accent_secondary);
+                draw_text(rt, brush, &self.fmt_small, def.name(en), wx + 24.0, wy + 4.0, 68.0, 18.0, pal.primary_text);
+            }
+        }
+
+        studio_h + 14.0
+    }
+
     fn draw_settings(
         &self,
         rt: &ID2D1HwndRenderTarget,
@@ -1616,8 +2316,8 @@ impl LiquidGlassUi {
         }
         cy += 98.0;
 
-        // Polling & Language & Tray Close
-        draw_glass_card(rt, brush, pal, x, cy, w, 136.0, 14.0);
+        // Polling & Language & Tray Close & Windows Startup
+        draw_glass_card(rt, brush, pal, x, cy, w, 176.0, 14.0);
         draw_text(rt, brush, &self.fmt_heading, s.poll_interval_label, x + 16.0, cy + 14.0, 220.0, 24.0, pal.primary_text);
         for (i, ms) in [500u64, 1000, 2000].iter().enumerate() {
             let bx = x + w - 280.0 + (i as f32) * 88.0;
@@ -1667,7 +2367,29 @@ impl LiquidGlassUi {
         });
         draw_pill(rt, brush, min_bx, cy + 92.0, 100.0, 28.0, 8.0, if min_on { pal.active_tab_bg } else { pal.secondary_btn_bg }, if min_on { pal.active_tab_border } else { pal.control_border });
         draw_text(rt, brush, &self.fmt_center_bold, if min_on { "ON" } else { "OFF" }, min_bx, cy + 92.0, 100.0, 28.0, pal.primary_text);
-        cy += 150.0;
+
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_heading,
+            tr(en, "Запускать вместе с Windows", "Launch at Windows Startup"),
+            x + 16.0,
+            cy + 134.0,
+            340.0,
+            24.0,
+            pal.primary_text,
+        );
+        let st_on = state.startup_enabled;
+        state.hits.push(HitRegion {
+            x: min_bx,
+            y: cy + 132.0,
+            w: 100.0,
+            h: 28.0,
+            action: UiAction::ToggleStartup,
+        });
+        draw_pill(rt, brush, min_bx, cy + 132.0, 100.0, 28.0, 8.0, if st_on { pal.active_tab_bg } else { pal.secondary_btn_bg }, if st_on { pal.active_tab_border } else { pal.control_border });
+        draw_text(rt, brush, &self.fmt_center_bold, if st_on { "ON" } else { "OFF" }, min_bx, cy + 132.0, 100.0, 28.0, pal.primary_text);
+        cy += 190.0;
 
         // Subsystems Card
         draw_glass_card(rt, brush, pal, x, cy, w, 92.0, 14.0);
@@ -1697,7 +2419,7 @@ impl LiquidGlassUi {
         cy += 106.0;
 
         // Tray Live Metrics Pin Card
-        draw_glass_card(rt, brush, pal, x, cy, w, 108.0, 14.0);
+        draw_glass_card(rt, brush, pal, x, cy, w, 146.0, 14.0);
         draw_text(rt, brush, &self.fmt_heading, s.tray_pins_title, x + 16.0, cy + 12.0, 380.0, 22.0, pal.primary_text);
         let candidates = [
             ("cpu.load.total", "CPU %"),
@@ -1705,23 +2427,487 @@ impl LiquidGlassUi {
             ("gpu.0.load", "GPU %"),
             ("mem.load", "RAM %"),
             ("drive.1.temp", "NVMe °C"),
+            ("periph.mouse.battery", tr(en, "Мышь %", "Mouse %")),
+            ("periph.keyboard.battery", tr(en, "Клава %", "Keybd %")),
+            ("periph.headset.battery", tr(en, "Наушники %", "Headset %")),
         ];
         for (i, (sid, lbl)) in candidates.iter().enumerate() {
-            let bx = x + 16.0 + (i as f32) * 118.0;
-            if bx + 110.0 <= x + w {
+            let col = i % 5;
+            let row = i / 5;
+            let bx = x + 16.0 + (col as f32) * 116.0;
+            let by = cy + 44.0 + (row as f32) * 44.0;
+            if bx + 108.0 <= x + w {
                 let pinned = state.is_pinned_to_tray(sid);
                 state.hits.push(HitRegion {
                     x: bx,
-                    y: cy + 48.0,
-                    w: 110.0,
+                    y: by,
+                    w: 108.0,
                     h: 34.0,
                     action: UiAction::ToggleTrayPin((*sid).to_string()),
                 });
-                draw_pill(rt, brush, bx, cy + 48.0, 110.0, 34.0, 8.0, if pinned { pal.active_tab_bg } else { pal.secondary_btn_bg }, if pinned { pal.active_tab_border } else { pal.control_border });
-                draw_text(rt, brush, &self.fmt_center_bold, lbl, bx, cy + 48.0, 110.0, 34.0, pal.primary_text);
+                draw_pill(rt, brush, bx, by, 108.0, 34.0, 8.0, if pinned { pal.active_tab_bg } else { pal.secondary_btn_bg }, if pinned { pal.active_tab_border } else { pal.control_border });
+                draw_text(rt, brush, &self.fmt_center_bold, lbl, bx, by, 108.0, 34.0, pal.primary_text);
             }
         }
-        cy += 122.0;
+        cy += 160.0;
+        cy - y + 16.0
+    }
+
+    fn draw_peripherals(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &mut AppState,
+        pal: &ThemeSurfacePalette,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        let en = state.is_english;
+        let devs = state.telemetry.peripherals().to_vec();
+        let mut cy = y;
+
+        // Top Header Card
+        draw_glass_card(rt, brush, pal, x, cy, w, 74.0, 14.0);
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_heading,
+            tr(
+                en,
+                "Периферия и беспроводные устройства",
+                "Peripherals & Wireless Power",
+            ),
+            x + 16.0,
+            cy + 12.0,
+            w - 160.0,
+            24.0,
+            pal.primary_text,
+        );
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_small,
+            tr(
+                en,
+                "Автоопределение устройств, выбор канала (Кабель / Bluetooth / 2.4 ГГц), возможности и вывод заряда в трей",
+                "Auto-detection, transport mode override (Cable / Bluetooth / 2.4 GHz), device capabilities, and Windows tray badges",
+            ),
+            x + 16.0,
+            cy + 39.0,
+            w - 160.0,
+            24.0,
+            pal.secondary_text,
+        );
+
+        let ref_bx = x + w - 128.0;
+        let ref_idx = state.hits.len();
+        state.hits.push(HitRegion {
+            x: ref_bx,
+            y: cy + 20.0,
+            w: 112.0,
+            h: 34.0,
+            action: UiAction::RefreshPeripherals,
+        });
+        let ref_hov = state.hovered_hit == Some(ref_idx);
+        draw_pill(
+            rt,
+            brush,
+            ref_bx,
+            cy + 20.0,
+            112.0,
+            34.0,
+            9.0,
+            if ref_hov { pal.control_hover_bg } else { pal.secondary_btn_bg },
+            pal.control_border,
+        );
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_center_bold,
+            tr(en, "Сканировать", "Refresh"),
+            ref_bx,
+            cy + 20.0,
+            112.0,
+            34.0,
+            pal.primary_text,
+        );
+        cy += 88.0;
+
+        if devs.is_empty() {
+            draw_glass_card(rt, brush, pal, x, cy, w, 90.0, 14.0);
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_body,
+                tr(
+                    en,
+                    "Подключённые периферийные устройства не найдены. Нажмите «Сканировать».",
+                    "No supported peripherals detected. Click Refresh.",
+                ),
+                x + 18.0,
+                cy + 28.0,
+                w - 36.0,
+                30.0,
+                pal.secondary_text,
+            );
+            return cy + 106.0 - y;
+        }
+
+        for dev in &devs {
+            let cap_row_h = 34.0f32;
+            let caps_h = (dev.capabilities.len() as f32) * cap_row_h;
+            let card_h = 148.0 + caps_h + 12.0;
+
+            draw_glass_card(rt, brush, pal, x, cy, w, card_h, 14.0);
+
+            // Device Icon Pill
+            let dev_icon = match dev.kind {
+                PeripheralKind::Mouse => paths::MOUSE,
+                PeripheralKind::Keyboard => paths::KEYBOARD,
+                PeripheralKind::Headset => paths::HEADPHONES,
+                PeripheralKind::Microphone => paths::MICROPHONE,
+                PeripheralKind::RgbController => paths::SPARKLES,
+                PeripheralKind::Other => paths::PERIPHERALS,
+            };
+            draw_pill(
+                rt,
+                brush,
+                x + 16.0,
+                cy + 14.0,
+                38.0,
+                38.0,
+                10.0,
+                pal.control_bg,
+                pal.control_border,
+            );
+            self.draw_icon(
+                rt,
+                brush,
+                dev_icon,
+                x + 24.0,
+                cy + 22.0,
+                22.0,
+                pal.accent_primary,
+            );
+
+            // Right side: Battery Badge + Pin to Tray + Pin to Overview (laid out first so title width fits cleanly)
+            let mut right_x = x + w - 16.0;
+
+            if dev.supports_tray_battery {
+                let ov_pinned = state.is_overview_custom_sensor(&dev.tray_sensor_id);
+                right_x -= 96.0;
+                state.hits.push(HitRegion {
+                    x: right_x,
+                    y: cy + 16.0,
+                    w: 96.0,
+                    h: 32.0,
+                    action: UiAction::ToggleOverviewCustomSensor(dev.tray_sensor_id.clone()),
+                });
+                draw_pill(
+                    rt,
+                    brush,
+                    right_x,
+                    cy + 16.0,
+                    96.0,
+                    32.0,
+                    8.0,
+                    if ov_pinned { pal.active_tab_bg } else { pal.secondary_btn_bg },
+                    if ov_pinned { pal.active_tab_border } else { pal.control_border },
+                );
+                draw_text(
+                    rt,
+                    brush,
+                    &self.fmt_center_bold,
+                    if ov_pinned {
+                        tr(en, "✓ Сводка", "✓ Overview")
+                    } else {
+                        tr(en, "+ Сводка", "+ Overview")
+                    },
+                    right_x,
+                    cy + 16.0,
+                    96.0,
+                    32.0,
+                    pal.primary_text,
+                );
+                right_x -= 8.0;
+
+                let tray_pinned = state.is_pinned_to_tray(&dev.tray_sensor_id);
+                right_x -= 94.0;
+                state.hits.push(HitRegion {
+                    x: right_x,
+                    y: cy + 16.0,
+                    w: 94.0,
+                    h: 32.0,
+                    action: UiAction::ToggleTrayPin(dev.tray_sensor_id.clone()),
+                });
+                draw_pill(
+                    rt,
+                    brush,
+                    right_x,
+                    cy + 16.0,
+                    94.0,
+                    32.0,
+                    8.0,
+                    if tray_pinned { pal.active_tab_bg } else { pal.secondary_btn_bg },
+                    if tray_pinned { pal.active_tab_border } else { pal.control_border },
+                );
+                draw_text(
+                    rt,
+                    brush,
+                    &self.fmt_center_bold,
+                    if tray_pinned {
+                        tr(en, "✓ В трее", "✓ In Tray")
+                    } else {
+                        tr(en, "+ В трей", "+ To Tray")
+                    },
+                    right_x,
+                    cy + 16.0,
+                    94.0,
+                    32.0,
+                    pal.primary_text,
+                );
+                right_x -= 10.0;
+            }
+
+            if let Some(bat) = &dev.battery {
+                let (bat_text, bat_color) = match (bat.percent, bat.charging, bat.standby) {
+                    (Some(p), true, _) => (
+                        format!("{p}% ⚡"),
+                        ArgbColor::rgb(56, 189, 248),
+                    ),
+                    (Some(p), false, _) => {
+                        let col = if p <= 15 {
+                            ArgbColor::rgb(248, 113, 113)
+                        } else if p <= 35 {
+                            ArgbColor::rgb(251, 191, 36)
+                        } else {
+                            ArgbColor::rgb(74, 222, 128)
+                        };
+                        (format!("{p}%"), col)
+                    }
+                    (None, _, true) => (
+                        tr(en, "Сон", "Standby").to_string(),
+                        pal.secondary_text,
+                    ),
+                    (None, _, false) => (
+                        tr(en, "Нет %", "N/A").to_string(),
+                        pal.disabled_text,
+                    ),
+                };
+                let badge_w = 88.0;
+                right_x -= badge_w;
+                draw_pill(
+                    rt,
+                    brush,
+                    right_x,
+                    cy + 16.0,
+                    badge_w,
+                    32.0,
+                    8.0,
+                    pal.control_bg,
+                    bat_color.with_alpha(180),
+                );
+                draw_text(
+                    rt,
+                    brush,
+                    &self.fmt_center_bold,
+                    &bat_text,
+                    right_x,
+                    cy + 16.0,
+                    badge_w,
+                    32.0,
+                    bat_color,
+                );
+                right_x -= 10.0;
+            }
+
+            // Title & Vendor / Auto badge
+            let title_w = (right_x - (x + 64.0)).max(140.0);
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_heading,
+                &dev.name,
+                x + 64.0,
+                cy + 12.0,
+                title_w,
+                24.0,
+                pal.primary_text,
+            );
+            let mode_tag = if dev.transport_pref == TransportPreference::Auto {
+                tr(en, "авто", "auto")
+            } else {
+                tr(en, "вручную", "manual")
+            };
+            let sub = format!(
+                "{} · {:04X}:{:04X} · {} ({})",
+                dev.kind.label(en),
+                dev.vid,
+                dev.pid,
+                dev.effective_transport.label(en),
+                mode_tag
+            );
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_small,
+                &sub,
+                x + 64.0,
+                cy + 36.0,
+                title_w,
+                20.0,
+                pal.secondary_text,
+            );
+
+            // Transport selector row
+            let mode_y = cy + 62.0;
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_small,
+                tr(en, "Канал связи:", "Connection:"),
+                x + 16.0,
+                mode_y + 7.0,
+                110.0,
+                20.0,
+                pal.secondary_text,
+            );
+
+            let modes = [
+                (PeripheralTransportOverride::Auto, TransportPreference::Auto, paths::CRYSTAL),
+                (PeripheralTransportOverride::Cable, TransportPreference::Cable, paths::USB_CABLE),
+                (PeripheralTransportOverride::Bluetooth, TransportPreference::Bluetooth, paths::BLUETOOTH),
+                (PeripheralTransportOverride::Radio24Ghz, TransportPreference::Radio24Ghz, paths::RADIO_WAVE),
+            ];
+            for (idx, (ov, core_pref, m_icon)) in modes.iter().enumerate() {
+                let bx = x + 128.0 + (idx as f32) * 116.0;
+                if bx + 108.0 <= x + w - 16.0 {
+                    let active = match (dev.transport_pref, *ov) {
+                        (TransportPreference::Auto, PeripheralTransportOverride::Auto) => true,
+                        (TransportPreference::Cable, PeripheralTransportOverride::Cable) => true,
+                        (TransportPreference::Bluetooth, PeripheralTransportOverride::Bluetooth) => true,
+                        (TransportPreference::Radio24Ghz, PeripheralTransportOverride::Radio24Ghz) => true,
+                        _ => false,
+                    };
+                    state.hits.push(HitRegion {
+                        x: bx,
+                        y: mode_y,
+                        w: 108.0,
+                        h: 30.0,
+                        action: UiAction::SetPeripheralTransport(dev.id.clone(), *ov),
+                    });
+                    draw_pill(
+                        rt,
+                        brush,
+                        bx,
+                        mode_y,
+                        108.0,
+                        30.0,
+                        8.0,
+                        if active { pal.active_tab_bg } else { pal.secondary_btn_bg },
+                        if active { pal.active_tab_border } else { pal.control_border },
+                    );
+                    self.draw_icon(
+                        rt,
+                        brush,
+                        m_icon,
+                        bx + 8.0,
+                        mode_y + 7.0,
+                        15.0,
+                        if active { pal.accent_primary } else { pal.secondary_text },
+                    );
+                    draw_text(
+                        rt,
+                        brush,
+                        &self.fmt_small,
+                        core_pref.label(en),
+                        bx + 28.0,
+                        mode_y + 7.0,
+                        76.0,
+                        18.0,
+                        pal.primary_text,
+                    );
+                }
+            }
+
+            // Transport switch explanation hint
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_small,
+                tr(
+                    en,
+                    "Подсказка: если 2.4 ГГц донгл определяется как кабель, переключите режим вручную — это обновит список возможностей, опрос HID и подпись в трее.",
+                    "Tip: if a 2.4 GHz dongle is detected as Cable, switch manually to update device capabilities, HID battery polling, and tray hints.",
+                ),
+                x + 16.0,
+                mode_y + 34.0,
+                w - 32.0,
+                22.0,
+                pal.disabled_text,
+            );
+
+            // Divider + Capabilities list
+            let mut cap_y = cy + 128.0;
+            draw_text(
+                rt,
+                brush,
+                &self.fmt_small,
+                tr(en, "Возможности:", "Capabilities:"),
+                x + 16.0,
+                cap_y,
+                160.0,
+                18.0,
+                pal.secondary_text,
+            );
+            cap_y += 18.0;
+
+            for cap in &dev.capabilities {
+                let dot_col = match cap.support {
+                    CapabilitySupport::Supported => ArgbColor::rgb(74, 222, 128),
+                    CapabilitySupport::Conditional => ArgbColor::rgb(251, 191, 36),
+                    CapabilitySupport::Unsupported => ArgbColor::rgb(248, 113, 113),
+                };
+                draw_pill(
+                    rt,
+                    brush,
+                    x + 20.0,
+                    cap_y + 5.0,
+                    8.0,
+                    8.0,
+                    4.0,
+                    dot_col,
+                    dot_col,
+                );
+                draw_text(
+                    rt,
+                    brush,
+                    &self.fmt_small,
+                    cap.label(en),
+                    x + 36.0,
+                    cap_y,
+                    260.0,
+                    18.0,
+                    pal.primary_text,
+                );
+                draw_text(
+                    rt,
+                    brush,
+                    &self.fmt_small,
+                    cap.detail(en),
+                    x + 300.0,
+                    cap_y,
+                    w - 318.0,
+                    28.0,
+                    pal.secondary_text,
+                );
+                cap_y += cap_row_h;
+            }
+
+            cy += card_h + 12.0;
+        }
+
         cy - y + 16.0
     }
 
@@ -1756,9 +2942,112 @@ impl LiquidGlassUi {
     }
 }
 
+fn collect_starred_nodes(groups: &[SensorGroup], state: &AppState, out: &mut Vec<SensorNode>) {
+    for g in groups {
+        for s in &g.sensors {
+            if state.is_overview_custom_sensor(&s.id) {
+                out.push(s.clone());
+            }
+        }
+        collect_starred_nodes(&g.children, state, out);
+    }
+}
+
 fn d2d_color(c: ArgbColor) -> D2D1_COLOR_F {
     let (r, g, b, a) = c.to_d2d_rgba();
     D2D1_COLOR_F { r, g, b, a }
+}
+
+fn compute_cover_crop(img_w: u32, img_h: u32, dst_w: f32, dst_h: f32) -> D2D_RECT_F {
+    let iw = img_w.max(1) as f32;
+    let ih = img_h.max(1) as f32;
+    let img_aspect = iw / ih;
+    let dst_aspect = dst_w.max(1.0) / dst_h.max(1.0);
+    if img_aspect > dst_aspect {
+        let crop_w = ih * dst_aspect;
+        let left = (iw - crop_w) * 0.5;
+        D2D_RECT_F {
+            left,
+            top: 0.0,
+            right: left + crop_w,
+            bottom: ih,
+        }
+    } else {
+        let crop_h = iw / dst_aspect;
+        let top = (ih - crop_h) * 0.5;
+        D2D_RECT_F {
+            left: 0.0,
+            top,
+            right: iw,
+            bottom: top + crop_h,
+        }
+    }
+}
+
+fn load_wic_d2d_bitmap(rt: &ID2D1HwndRenderTarget, path: &str) -> Option<ID2D1Bitmap> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut orig_w = 0u32;
+        let mut orig_h = 0u32;
+        frame.GetSize(&mut orig_w, &mut orig_h).ok()?;
+        if orig_w == 0 || orig_h == 0 {
+            return None;
+        }
+
+        // Cap decoded wallpaper dimensions to <= 1920x1080 to keep RAM/VRAM lightweight
+        let max_w = 1920u32;
+        let max_h = 1080u32;
+        let (target_w, target_h, source): (u32, u32, IWICBitmapSource) =
+            if orig_w > max_w || orig_h > max_h {
+                let scale = (max_w as f32 / orig_w as f32).min(max_h as f32 / orig_h as f32);
+                let tw = ((orig_w as f32 * scale).round() as u32).max(1);
+                let th = ((orig_h as f32 * scale).round() as u32).max(1);
+                let scaler = factory.CreateBitmapScaler().ok()?;
+                scaler
+                    .Initialize(&frame, tw, th, WICBitmapInterpolationModeFant)
+                    .ok()?;
+                (tw, th, scaler.into())
+            } else {
+                (orig_w, orig_h, frame.into())
+            };
+
+        let converted =
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source).ok()?;
+        let stride = target_w * 4;
+        let buf_len = (stride * target_h) as usize;
+        let mut pixels = vec![0u8; buf_len];
+        converted.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: target_w,
+                height: target_h,
+            },
+            Some(pixels.as_ptr() as *const _),
+            stride,
+            &props,
+        )
+        .ok()
+    }
 }
 
 fn create_orb_layer_bitmap(rt: &ID2D1HwndRenderTarget) -> windows::core::Result<ID2D1Bitmap> {

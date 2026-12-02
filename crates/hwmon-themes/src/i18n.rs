@@ -56,6 +56,7 @@ pub struct UiStrings {
     pub app_title: &'static str,
     pub nav_overview: &'static str,
     pub nav_sensors: &'static str,
+    pub nav_peripherals: &'static str,
     pub nav_charts: &'static str,
     pub nav_themes: &'static str,
     pub nav_settings: &'static str,
@@ -85,6 +86,7 @@ pub fn ui_strings(is_english: bool) -> UiStrings {
             app_title: "PC Resource Monitor",
             nav_overview: "Overview",
             nav_sensors: "Sensors",
+            nav_peripherals: "Peripherals",
             nav_charts: "Charts",
             nav_themes: "Themes",
             nav_settings: "Settings",
@@ -105,13 +107,14 @@ pub fn ui_strings(is_english: bool) -> UiStrings {
             hide_to_tray: "To Tray",
             tray_show: "Open Monitor",
             tray_exit: "Exit",
-            tray_pins_title: "Tray Live Metrics (max 3)",
+            tray_pins_title: "Tray Live Metrics (max 5)",
         }
     } else {
         UiStrings {
             app_title: "PC Resource Monitor",
             nav_overview: "Сводка",
             nav_sensors: "Датчики",
+            nav_peripherals: "Периферия",
             nav_charts: "Графики",
             nav_themes: "Темы",
             nav_settings: "Настройки",
@@ -132,7 +135,7 @@ pub fn ui_strings(is_english: bool) -> UiStrings {
             hide_to_tray: "В трей",
             tray_show: "Открыть монитор",
             tray_exit: "Выход",
-            tray_pins_title: "Показатели в трее (до 3)",
+            tray_pins_title: "Показатели в трее (до 5)",
         }
     }
 }

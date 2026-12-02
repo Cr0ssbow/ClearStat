@@ -1,7 +1,24 @@
 use crate::catalog::{DEFAULT_THEME_ID, find_by_id};
+use crate::custom_theme::CustomThemeConfig;
 use crate::i18n::LanguagePreference;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeripheralTransportOverride {
+    Auto,
+    Cable,
+    Bluetooth,
+    Radio24Ghz,
+}
+
+impl Default for PeripheralTransportOverride {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,6 +171,10 @@ pub struct AppSettings {
     pub window_rect: Option<WindowRect>,
     pub subsystems: SubsystemSettings,
     pub overview: OverviewConfig,
+    pub peripheral_transports: BTreeMap<String, PeripheralTransportOverride>,
+    pub custom_themes: Vec<CustomThemeConfig>,
+    pub background_image_path: Option<String>,
+    pub background_image_opacity: u8,
 }
 
 impl Default for AppSettings {
@@ -165,7 +186,7 @@ impl Default for AppSettings {
             weather_animation_enabled: true,
             language: LanguagePreference::Auto,
             poll_interval_ms: 1000,
-            minimize_to_tray: true,
+            minimize_to_tray: false,
             tray_sensors: vec![
                 TraySensorPin {
                     sensor_id: "cpu.load.total".to_string(),
@@ -181,20 +202,36 @@ impl Default for AppSettings {
             window_rect: None,
             subsystems: SubsystemSettings::default(),
             overview: OverviewConfig::default(),
+            peripheral_transports: BTreeMap::new(),
+            custom_themes: Vec::new(),
+            background_image_path: None,
+            background_image_opacity: 55,
         }
     }
 }
 
 impl AppSettings {
     pub fn sanitize(&mut self) {
-        self.theme_id = find_by_id(&self.theme_id).id.to_string();
+        for ct in &mut self.custom_themes {
+            ct.sanitize();
+        }
+        let is_custom = self.custom_themes.iter().any(|c| c.id == self.theme_id);
+        if !is_custom {
+            self.theme_id = find_by_id(&self.theme_id).id.to_string();
+        }
+        self.background_image_opacity = self.background_image_opacity.clamp(15, 100);
+        if let Some(p) = &self.background_image_path {
+            if p.trim().is_empty() {
+                self.background_image_path = None;
+            }
+        }
         self.poll_interval_ms = match self.poll_interval_ms {
             0..=750 => 500,
             751..=1500 => 1000,
             _ => 2000,
         };
-        if self.tray_sensors.len() > 3 {
-            self.tray_sensors.truncate(3);
+        if self.tray_sensors.len() > 5 {
+            self.tray_sensors.truncate(5);
         }
         if let Some(r) = &mut self.window_rect {
             if r.width < 640 {
@@ -236,6 +273,11 @@ pub fn load_settings(path: Option<&Path>) -> AppSettings {
 }
 
 pub fn save_settings(settings: &AppSettings, path: Option<&Path>) {
+    #[cfg(test)]
+    if path.is_none() {
+        panic!("Tests must pass an explicit temporary path to save_settings");
+    }
+
     let owned;
     let target = match path {
         Some(p) => p,
@@ -251,7 +293,15 @@ pub fn save_settings(settings: &AppSettings, path: Option<&Path>) {
     let mut clean = settings.clone();
     clean.sanitize();
     if let Ok(json) = serde_json::to_string_pretty(&clean) {
-        let _ = std::fs::write(target, json);
+        let tmp = target.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            if std::fs::rename(&tmp, target).is_err() {
+                let _ = std::fs::write(target, &json);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::write(target, &json);
+        }
     }
 }
 

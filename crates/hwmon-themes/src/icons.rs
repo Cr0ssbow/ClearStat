@@ -25,6 +25,15 @@ pub mod paths {
     pub const BONSAI: &str = "M 6,19 H 18 L 16.8,21 H 7.2 Z M 12,19 C 12,15 10,13 12,10.5 M 6.5,10.5 A 3.4,2.8 0 1 1 11,7 A 3.8,3.2 0 1 1 17.5,10.8 A 2.8,2.4 0 1 1 6.5,10.5 Z";
     pub const TRANSLATE: &str = "M 3,6 H 13 M 8,4 V 6 C 8,9.8 5.8,12.5 3.5,14 M 5,9 C 6,10.8 8,12.5 10.5,13.6 M 13.5,20 L 17,11 L 20.5,20 M 14.7,17.2 H 19.3";
     pub const CHART_LINE: &str = "M 3,19 H 21 M 5,15 L 10,10 L 14,13 L 20,6";
+    pub const PERIPHERALS: &str = "M 7,8 H 17 V 14 A 5,5 0 0 1 7,14 Z M 9.5,3 V 8 M 14.5,3 V 8 M 12,19 V 22";
+    pub const MOUSE: &str = "M 12,3 C 8.5,3 6,5.5 6,9 V 15 A 6,6 0 0 0 18,15 V 9 C 18,5.5 15.5,3 12,3 Z M 12,6.5 V 10.5";
+    pub const KEYBOARD: &str = "M 3,6.5 H 21 V 17.5 H 3 Z M 6,10 H 8 M 10.5,10 H 13.5 M 16,10 H 18 M 7.5,14 H 16.5";
+    pub const HEADPHONES: &str = "M 4.5,14 V 11.5 A 7.5,7.5 0 0 1 19.5,11.5 V 14 M 4,13 H 7.5 V 19.5 H 4 Z M 16.5,13 H 20 V 19.5 H 16.5 Z";
+    pub const MICROPHONE: &str = "M 12,3 A 3,3 0 0 0 9,6 V 11 A 3,3 0 0 0 15,11 V 6 A 3,3 0 0 0 12,3 Z M 6.5,11 A 5.5,5.5 0 0 0 17.5,11 M 12,16.5 V 20.5 M 8.5,20.5 H 15.5";
+    pub const BLUETOOTH: &str = "M 11.5,3 V 21 L 17,16.5 L 7.5,8.5 M 11.5,3 L 17,7.5 L 7.5,15.5";
+    pub const USB_CABLE: &str = "M 12,3 V 17.5 M 9,6 L 12,3 L 15,6 M 12,17.5 A 2,2 0 1 0 12,21.5 A 2,2 0 1 0 12,17.5";
+    pub const RADIO_WAVE: &str = "M 12,16.5 A 1.5,1.5 0 1 0 12,19.5 A 1.5,1.5 0 1 0 12,16.5 M 8.2,13.5 A 5.5,5.5 0 0 1 15.8,13.5 M 5,10 A 10,10 0 0 1 19,10";
+    pub const BATTERY_SMALL: &str = "M 4,7 H 18 V 17 H 4 Z M 18,10 H 20 V 14 H 18";
 }
 
 pub const fn weather_icon_path(kind: WeatherEffectKind) -> &'static str {

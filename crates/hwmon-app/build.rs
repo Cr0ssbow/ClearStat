@@ -219,7 +219,113 @@ fn build_win32_res(frames: &[(u32, Vec<u8>)]) -> Vec<u8> {
         grp.extend_from_slice(&((idx + 1) as u16).to_le_bytes()); // nID
     }
     push_res_record(&mut res, 14, 1, 0x1030, 0x0409, &grp);
+
+    // RT_VERSION (type = 16), ID = 1 -> sets friendly "PC Resource Monitor" name in Task Manager
+    let ver = build_version_info_res();
+    push_res_record(&mut res, 16, 1, 0x0030, 0x0409, &ver);
+
     res
+}
+
+fn build_version_info_res() -> Vec<u8> {
+    let mut fixed = Vec::with_capacity(52);
+    fixed.extend_from_slice(&0xFEEF_04BDu32.to_le_bytes()); // dwSignature
+    fixed.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // dwStrucVersion
+    fixed.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // dwFileVersionMS (1.0)
+    fixed.extend_from_slice(&0x0000_0000u32.to_le_bytes()); // dwFileVersionLS (0.0)
+    fixed.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // dwProductVersionMS (1.0)
+    fixed.extend_from_slice(&0x0000_0000u32.to_le_bytes()); // dwProductVersionLS (0.0)
+    fixed.extend_from_slice(&0x0000_003Fu32.to_le_bytes()); // dwFileFlagsMask
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileFlags
+    fixed.extend_from_slice(&0x0004_0004u32.to_le_bytes()); // dwFileOS (VOS_NT_WINDOWS32)
+    fixed.extend_from_slice(&0x0000_0001u32.to_le_bytes()); // dwFileType (VFT_APP)
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileSubtype
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateMS
+    fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateLS
+
+    let strings = [
+        ("FileDescription", "PC Resource Monitor"),
+        ("ProductName", "PC Resource Monitor"),
+        ("FileVersion", "1.0.0.0"),
+        ("ProductVersion", "1.0.0.0"),
+        ("OriginalFilename", "hwmon-app.exe"),
+        ("InternalName", "PC Resource Monitor"),
+    ];
+
+    let string_table = build_ver_node("040904B0", 1, &[], |buf| {
+        for (k, v) in &strings {
+            let mut val_w = Vec::new();
+            push_utf16z(&mut val_w, v);
+            let val_chars = (val_w.len() / 2) as u16;
+            let node = build_ver_node_with_val_len(k, 1, val_chars, &val_w, |_| {});
+            align4(buf);
+            buf.extend_from_slice(&node);
+        }
+    });
+
+    let string_file_info = build_ver_node("StringFileInfo", 1, &[], |buf| {
+        align4(buf);
+        buf.extend_from_slice(&string_table);
+    });
+
+    // VarFileInfo -> Translation (0x0409 = English US, 0x04B0 = Unicode 1200)
+    let trans_val: [u8; 4] = [0x09, 0x04, 0xB0, 0x04];
+    let var_node = build_ver_node_with_val_len("Translation", 0, 4, &trans_val, |_| {});
+    let var_file_info = build_ver_node("VarFileInfo", 1, &[], |buf| {
+        align4(buf);
+        buf.extend_from_slice(&var_node);
+    });
+
+    build_ver_node_with_val_len("VS_VERSION_INFO", 0, fixed.len() as u16, &fixed, |buf| {
+        align4(buf);
+        buf.extend_from_slice(&string_file_info);
+        align4(buf);
+        buf.extend_from_slice(&var_file_info);
+    })
+}
+
+fn build_ver_node(
+    key: &str,
+    w_type: u16,
+    value: &[u8],
+    write_children: impl FnOnce(&mut Vec<u8>),
+) -> Vec<u8> {
+    build_ver_node_with_val_len(key, w_type, value.len() as u16, value, write_children)
+}
+
+fn build_ver_node_with_val_len(
+    key: &str,
+    w_type: u16,
+    w_value_len: u16,
+    value: &[u8],
+    write_children: impl FnOnce(&mut Vec<u8>),
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
+    out.extend_from_slice(&w_value_len.to_le_bytes());
+    out.extend_from_slice(&w_type.to_le_bytes());
+    push_utf16z(&mut out, key);
+    align4(&mut out);
+    if !value.is_empty() {
+        out.extend_from_slice(value);
+    }
+    write_children(&mut out);
+    let len = out.len() as u16;
+    out[0..2].copy_from_slice(&len.to_le_bytes());
+    out
+}
+
+fn push_utf16z(out: &mut Vec<u8>, s: &str) {
+    for ch in s.encode_utf16() {
+        out.extend_from_slice(&ch.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+}
+
+fn align4(out: &mut Vec<u8>) {
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
 }
 
 fn push_res_record(out: &mut Vec<u8>, res_type: u16, res_id: u16, mem_flags: u16, lang: u16, data: &[u8]) {

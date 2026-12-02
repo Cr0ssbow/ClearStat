@@ -69,6 +69,54 @@ impl ArgbColor {
             (fg.b as f32 * alpha + self.b as f32 * inv).round() as u8,
         )
     }
+
+    pub fn to_hex_rgb(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+}
+
+/// Runtime-safe hex parser for `#RRGGBB` or `#AARRGGBB`. Returns `None` on malformed strings.
+pub fn parse_hex_color(hex: &str) -> Option<ArgbColor> {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if trimmed.len() == 6 {
+        let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+        Some(ArgbColor::rgb(r, g, b))
+    } else if trimmed.len() == 8 {
+        let a = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
+        let r = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
+        let g = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+        let b = u8::from_str_radix(&trimmed[6..8], 16).ok()?;
+        Some(ArgbColor::argb(a, r, g, b))
+    } else {
+        None
+    }
+}
+
+/// Extracts HSL hue in `[0.0, 360.0)` from an `ArgbColor`.
+pub fn rgb_to_hue(c: ArgbColor) -> f64 {
+    let r = c.r as f64 / 255.0;
+    let g = c.g as f64 / 255.0;
+    let b = c.b as f64 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    if d <= 1e-6 {
+        return 200.0;
+    }
+    let h = if (max - r).abs() < 1e-9 {
+        ((g - b) / d) % 6.0
+    } else if (max - g).abs() < 1e-9 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    let deg = h * 60.0;
+    if deg < 0.0 { deg + 360.0 } else { deg }
 }
 
 const fn parse_hex_nibble(b: u8) -> u8 {
