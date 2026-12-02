@@ -104,9 +104,9 @@ struct NvAllClockFreqs {
 #[derive(Clone, Copy)]
 struct NvPowerChannel {
     channel: u32,
-    _rsvd: [u32; 3],
+    _rsvd: u32,
     power_mw: u32,
-    _rsvd2: [u32; 3],
+    _rsvd2: u32,
 }
 
 #[repr(C)]
@@ -114,6 +114,125 @@ struct NvPowerTopologyStatus {
     version: u32,
     count: u32,
     entries: [NvPowerChannel; 4],
+}
+
+// ---------------- NVML dynamic bindings (official NVIDIA Management Library) ----------------
+type NvmlInitFn = unsafe extern "C" fn() -> i32;
+type NvmlShutdownFn = unsafe extern "C" fn() -> i32;
+type NvmlDeviceGetHandleByIndexFn = unsafe extern "C" fn(index: u32, device: *mut *mut c_void) -> i32;
+type NvmlDeviceGetPowerUsageFn = unsafe extern "C" fn(device: *mut c_void, power_mw: *mut u32) -> i32;
+type NvmlDeviceGetFanSpeedFn = unsafe extern "C" fn(device: *mut c_void, speed_pct: *mut u32) -> i32;
+type NvmlDeviceGetFanSpeedRpmFn = unsafe extern "C" fn(device: *mut c_void, fan_idx: u32, rpm: *mut u32) -> i32;
+
+struct NvmlBackend {
+    module: HMODULE,
+    shutdown: Option<NvmlShutdownFn>,
+    get_handle: NvmlDeviceGetHandleByIndexFn,
+    get_power: Option<NvmlDeviceGetPowerUsageFn>,
+    get_fan_pct: Option<NvmlDeviceGetFanSpeedFn>,
+    get_fan_rpm: Option<NvmlDeviceGetFanSpeedRpmFn>,
+}
+
+impl NvmlBackend {
+    fn try_load() -> Option<Self> {
+        let module = unsafe { LoadLibraryW(w!("nvml.dll")) }.ok()?;
+        let init_ptr = unsafe { GetProcAddress(module, PCSTR(c"nvmlInit_v2".as_ptr() as *const u8)) };
+        let Some(init_ptr) = init_ptr else {
+            unsafe {
+                let _ = FreeLibrary(module);
+            }
+            return None;
+        };
+        let init_fn: NvmlInitFn = unsafe { std::mem::transmute(init_ptr) };
+        if unsafe { init_fn() } != 0 {
+            unsafe {
+                let _ = FreeLibrary(module);
+            }
+            return None;
+        }
+        let get_handle_ptr = unsafe {
+            GetProcAddress(
+                module,
+                PCSTR(c"nvmlDeviceGetHandleByIndex_v2".as_ptr() as *const u8),
+            )
+        };
+        let Some(get_handle_ptr) = get_handle_ptr else {
+            unsafe {
+                let _ = FreeLibrary(module);
+            }
+            return None;
+        };
+
+        let shutdown = unsafe {
+            GetProcAddress(module, PCSTR(c"nvmlShutdown".as_ptr() as *const u8))
+                .map(|p| std::mem::transmute::<_, NvmlShutdownFn>(p))
+        };
+        let get_power = unsafe {
+            GetProcAddress(module, PCSTR(c"nvmlDeviceGetPowerUsage".as_ptr() as *const u8))
+                .map(|p| std::mem::transmute::<_, NvmlDeviceGetPowerUsageFn>(p))
+        };
+        let get_fan_pct = unsafe {
+            GetProcAddress(module, PCSTR(c"nvmlDeviceGetFanSpeed".as_ptr() as *const u8))
+                .map(|p| std::mem::transmute::<_, NvmlDeviceGetFanSpeedFn>(p))
+        };
+        let get_fan_rpm = unsafe {
+            GetProcAddress(module, PCSTR(c"nvmlDeviceGetFanSpeedRPM".as_ptr() as *const u8))
+                .map(|p| std::mem::transmute::<_, NvmlDeviceGetFanSpeedRpmFn>(p))
+        };
+
+        Some(Self {
+            module,
+            shutdown,
+            get_handle: unsafe { std::mem::transmute(get_handle_ptr) },
+            get_power,
+            get_fan_pct,
+            get_fan_rpm,
+        })
+    }
+
+    fn poll_gpu(&self, gpu_idx: u32, reading: &mut GpuReading) {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        if unsafe { (self.get_handle)(gpu_idx, &mut dev) } != 0 || dev.is_null() {
+            return;
+        }
+        if reading.power_w.is_none() {
+            if let Some(f) = self.get_power {
+                let mut mw = 0u32;
+                if unsafe { f(dev, &mut mw) } == 0 && mw > 0 && mw < 1_500_000 {
+                    reading.power_w = Some(mw as f64 / 1000.0);
+                }
+            }
+        }
+        if reading.fan_pct.is_none() {
+            if let Some(f) = self.get_fan_pct {
+                let mut pct = 0u32;
+                if unsafe { f(dev, &mut pct) } == 0 && pct <= 100 {
+                    reading.fan_pct = Some(pct as f64);
+                }
+            }
+        }
+        if reading.fan_rpm.is_none() {
+            if let Some(f) = self.get_fan_rpm {
+                let mut rpm = 0u32;
+                if unsafe { f(dev, 0, &mut rpm) } == 0 && rpm < 15_000 {
+                    reading.fan_rpm = Some(rpm as f64);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for NvmlBackend {
+    fn drop(&mut self) {
+        if let Some(sd) = self.shutdown {
+            unsafe {
+                let _ = sd();
+            }
+        }
+        unsafe {
+            let _ = FreeLibrary(self.module);
+        }
+    }
 }
 
 const fn nv_make_ver<T>(ver: u32) -> u32 {
@@ -204,15 +323,20 @@ impl NvApiBackend {
             if p.is_null() { None } else { Some(unsafe { std::mem::transmute(p) }) }
         };
         let get_pstates = {
-            let p = resolve(0x189A_1FDF);
-            if p.is_null() { None } else { Some(unsafe { std::mem::transmute(p) }) }
+            let p = resolve(0x60DE_D2ED);
+            if p.is_null() {
+                let p2 = resolve(0x189A_1FDF);
+                if p2.is_null() { None } else { Some(unsafe { std::mem::transmute(p2) }) }
+            } else {
+                Some(unsafe { std::mem::transmute(p) })
+            }
         };
         let get_clocks = {
             let p = resolve(0xDCB6_16C3);
             if p.is_null() { None } else { Some(unsafe { std::mem::transmute(p) }) }
         };
         let get_tach = {
-            let p = resolve(0xDA14_1340);
+            let p = resolve(0x5F60_8315);
             if p.is_null() { None } else { Some(unsafe { std::mem::transmute(p) }) }
         };
         let get_power = {
@@ -308,15 +432,24 @@ impl NvApiBackend {
                 count: 0,
                 entries: [NvPowerChannel {
                     channel: 0,
-                    _rsvd: [0; 3],
+                    _rsvd: 0,
                     power_mw: 0,
-                    _rsvd2: [0; 3],
+                    _rsvd2: 0,
                 }; 4],
             };
             if unsafe { f(handle, &mut pwr) } == 0 && pwr.count > 0 {
-                let mw = pwr.entries[0].power_mw;
-                if mw > 0 && mw < 1_500_000 {
-                    reading.power_w = Some(mw as f64 / 1000.0);
+                let count = (pwr.count as usize).min(4);
+                // Prefer board/total channel (channel == 1) if present, else channel 0
+                let mut best_mw = 0u32;
+                for e in &pwr.entries[..count] {
+                    if e.channel == 1 && e.power_mw > 0 {
+                        best_mw = e.power_mw;
+                        break;
+                    }
+                    best_mw = best_mw.max(e.power_mw);
+                }
+                if best_mw > 0 && best_mw < 1_500_000 {
+                    reading.power_w = Some(best_mw as f64 / 1000.0);
                 }
             }
         }
@@ -640,6 +773,7 @@ pub fn parse_luid_from_pdh_instance(instance: &str) -> Option<(i32, u32)> {
 pub struct GpuSampler {
     adapters: Vec<DxgiAdapterInfo>,
     nvapi: Option<NvApiBackend>,
+    nvml: Option<NvmlBackend>,
     adl: Option<AmdAdlBackend>,
     pdh_gpu: Option<PdhGpuLoadQuery>,
     need_pdh_engine_load: bool,
@@ -656,6 +790,11 @@ impl GpuSampler {
         } else {
             None
         };
+        let nvml = if has_nvidia {
+            NvmlBackend::try_load()
+        } else {
+            None
+        };
         let adl = if has_amd {
             AmdAdlBackend::try_load()
         } else {
@@ -668,6 +807,7 @@ impl GpuSampler {
         Self {
             adapters,
             nvapi,
+            nvml,
             adl,
             pdh_gpu,
             need_pdh_engine_load,
@@ -718,8 +858,11 @@ impl GpuSampler {
             if ad.vendor_id == 0x10DE {
                 if let Some(nv) = &self.nvapi {
                     nv.poll_gpu(nv_idx, &mut reading);
-                    nv_idx += 1;
                 }
+                if let Some(nvml) = &self.nvml {
+                    nvml.poll_gpu(nv_idx as u32, &mut reading);
+                }
+                nv_idx += 1;
             } else if ad.vendor_id == 0x1002 {
                 if let Some(adl) = &self.adl {
                     let (t, hot) = adl.poll_first_temp();

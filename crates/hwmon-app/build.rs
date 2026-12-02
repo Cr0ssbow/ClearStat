@@ -248,3 +248,4 @@ fn push_res_record(out: &mut Vec<u8>, res_type: u16, res_id: u16, mem_flags: u16
         out.push(0);
     }
 }
+

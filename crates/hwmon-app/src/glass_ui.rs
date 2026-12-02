@@ -617,7 +617,7 @@ impl LiquidGlassUi {
         if ov.show_network_card || ov.show_board_bios {
             cards.push(OverviewCardKind::NetAndSys);
         }
-        if ov.show_battery && tree.roots.iter().any(|r| r.id == "battery") {
+        if ov.show_battery {
             cards.push(OverviewCardKind::Battery);
         }
 
@@ -919,6 +919,7 @@ impl LiquidGlassUi {
                     let core_clk = sensor_val(tree, &format!("{}.clock.core", gpu_g.id));
                     let mem_clk = sensor_val(tree, &format!("{}.clock.mem", gpu_g.id));
                     let fan_rpm = sensor_val(tree, &format!("{}.fan.rpm", gpu_g.id));
+                    let fan_pct = sensor_val(tree, &format!("{}.fan.pct", gpu_g.id));
                     let power_w = sensor_val(tree, &format!("{}.power", gpu_g.id));
 
                     draw_text(rt, brush, &self.fmt_heading, tr(en, "Видеокарта (GPU)", "Graphics (GPU)"), x + 16.0, y + 12.0, w - 110.0, 24.0, pal.primary_text);
@@ -955,12 +956,18 @@ impl LiquidGlassUi {
                         cy += 20.0;
                     }
                     if ov.show_gpu_fan_power {
+                        let fan_str = match (fan_rpm, fan_pct) {
+                            (Some(r), Some(p)) => format!("{r:.0} RPM ({p:.0}%)"),
+                            (Some(r), None) => format!("{r:.0} RPM"),
+                            (None, Some(p)) => format!("{p:.0}%"),
+                            (None, None) => "N/A".into(),
+                        };
                         let fp = format!(
                             "{}: {}  ·  {}: {}",
                             tr(en, "Кулер", "Fan"),
-                            fan_rpm.map(|v| format!("{v:.0} RPM")).unwrap_or_else(|| "N/A".into()),
+                            fan_str,
                             tr(en, "Питание", "Power"),
-                            power_w.map(|v| format!("{v:.1} W")).unwrap_or_else(|| "N/A".into()),
+                            power_w.map(|v| format!("{v:.1} {}", tr(en, "Вт", "W"))).unwrap_or_else(|| "N/A".into()),
                         );
                         draw_text(rt, brush, &self.fmt_small, &fp, x + 16.0, cy, w - 32.0, 18.0, pal.secondary_text);
                     }
@@ -999,7 +1006,23 @@ impl LiquidGlassUi {
                 if ov.show_ram_commit_cache {
                     let commit = sensor_val(tree, "mem.commit").unwrap_or(0.0);
                     let cache = sensor_val(tree, "mem.cache").unwrap_or(0.0);
-                    draw_text(rt, brush, &self.fmt_small, &format!("Commit: {commit:.2} GB  ·  Cache: {cache:.0} MB"), x + 16.0, cy, w - 32.0, 18.0, pal.secondary_text);
+                    draw_text(
+                        rt,
+                        brush,
+                        &self.fmt_small,
+                        &format!(
+                            "{}: {commit:.2} {}  ·  {}: {cache:.0} {}",
+                            tr(en, "Вирт. резерв (Commit)", "Commit"),
+                            tr(en, "ГБ", "GB"),
+                            tr(en, "Кэш ОС", "OS Cache"),
+                            tr(en, "МБ", "MB")
+                        ),
+                        x + 16.0,
+                        cy,
+                        w - 32.0,
+                        18.0,
+                        pal.secondary_text,
+                    );
                     cy += 20.0;
                 }
                 if ov.show_ram_dimms {
@@ -1104,18 +1127,32 @@ impl LiquidGlassUi {
             }
             OverviewCardKind::Battery => {
                 draw_text(rt, brush, &self.fmt_heading, tr(en, "Батарея", "Battery"), x + 16.0, y + 12.0, w - 110.0, 24.0, pal.primary_text);
-                let chg = sensor_val(tree, "bat.0.charge").unwrap_or(0.0);
-                draw_text(rt, brush, &self.fmt_value_right, &format!("{chg:.0}%"), x + w - 96.0, y + 12.0, 80.0, 24.0, pal.accent_secondary);
-                draw_progress_bar(rt, brush, pal, x + 16.0, y + 46.0, w - 32.0, 8.0, (chg / 100.0) as f32, pal.accent_primary);
-                let pwr = sensor_val(tree, "bat.0.power").unwrap_or(0.0);
-                let wear = sensor_val(tree, "bat.0.wear");
-                let line = format!(
-                    "{}: {:.2} W{}",
-                    tr(en, "Мощность", "Power"),
-                    pwr,
-                    wear.map(|w| format!("  ·  {}: {:.1}%", tr(en, "Износ", "Wear"), w)).unwrap_or_default()
-                );
-                draw_text(rt, brush, &self.fmt_small, &line, x + 16.0, y + 66.0, w - 32.0, 18.0, pal.secondary_text);
+                if tree.roots.iter().any(|r| r.id == "battery") {
+                    let chg = sensor_val(tree, "bat.0.charge").unwrap_or(0.0);
+                    draw_text(rt, brush, &self.fmt_value_right, &format!("{chg:.0}%"), x + w - 96.0, y + 12.0, 80.0, 24.0, pal.accent_secondary);
+                    draw_progress_bar(rt, brush, pal, x + 16.0, y + 46.0, w - 32.0, 8.0, (chg / 100.0) as f32, pal.accent_primary);
+                    let pwr = sensor_val(tree, "bat.0.power").unwrap_or(0.0);
+                    let wear = sensor_val(tree, "bat.0.wear");
+                    let line = format!(
+                        "{}: {:.2} W{}",
+                        tr(en, "Мощность", "Power"),
+                        pwr,
+                        wear.map(|w| format!("  ·  {}: {:.1}%", tr(en, "Износ", "Wear"), w)).unwrap_or_default()
+                    );
+                    draw_text(rt, brush, &self.fmt_small, &line, x + 16.0, y + 66.0, w - 32.0, 18.0, pal.secondary_text);
+                } else {
+                    draw_text(
+                        rt,
+                        brush,
+                        &self.fmt_small,
+                        tr(en, "Встроенная батарея не обнаружена (настольный ПК или ИБП без HID)", "No built-in battery detected (Desktop PC)"),
+                        x + 16.0,
+                        y + 48.0,
+                        w - 32.0,
+                        42.0,
+                        pal.secondary_text,
+                    );
+                }
             }
         }
     }

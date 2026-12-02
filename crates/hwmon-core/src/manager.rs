@@ -518,6 +518,17 @@ impl TelemetryManager {
                     0,
                 );
             }
+            if let Some(fpct) = gpu.fan_pct {
+                g.upsert_numeric(
+                    &format!("{group_id}.fan.pct"),
+                    "Вентилятор GPU (%)",
+                    "GPU Fan Duty",
+                    SensorKind::Fan,
+                    fpct,
+                    SensorUnit::Percent,
+                    0,
+                );
+            }
             if gpu.vram_total_mb > 0.0 {
                 g.upsert_numeric(
                     &format!("{group_id}.vram.used"),
@@ -765,6 +776,14 @@ mod tests {
         assert!(tree.find_sensor("mem.load").is_some());
         assert!(tree.find_sensor("mem.used").is_some());
         assert!(tree.find_sensor("sys.uptime").is_some());
+
+        if let Some(gpu_g) = tree.roots.iter().find(|r| r.id.starts_with("gpu.")) {
+            for s in &gpu_g.sensors {
+                if let Some(v) = &s.value {
+                    println!("GPU sensor [{}]: {}", s.id, v.format_current(true));
+                }
+            }
+        }
     }
 
     #[test]

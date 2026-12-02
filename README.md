@@ -35,3 +35,4 @@ cargo build --release -p hwmon-app
 ```
 
 Готовый `.exe` собирается в `target\release\hwmon-app.exe` (~0.7 МБ).
+
